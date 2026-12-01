@@ -2052,6 +2052,16 @@ const belumAbsenFiltered = useMemo(() => {
     setIzinReasons(prev => ({ ...prev, [name]: r }));
     setIzinPopup(null); setIzinCustomTemp(""); setChangeReasonConfirm(null);
     toast(`✅ ${name} — Izin (${r})`);
+    if (showBelumAbsen) {
+      setBelumAbsenSearch("");
+      setTimeout(() => {
+        try {
+          if (belumSearchRef.current) {
+            belumSearchRef.current.focus({ preventScroll: true });
+          }
+        } catch {}
+      }, 80);
+    }
   };
 
   const isStudentAbsenOpen = () => {
@@ -4578,10 +4588,19 @@ h("button", {
 })(),
           h("input", {
             ref: belumSearchRef,
-            type: "text", value: belumAbsenSearch,
+            type: "text",
+            inputMode: "search",
+            value: belumAbsenSearch,
             onChange: e => setBelumAbsenSearch(e.target.value),
+            onBlur: e => {
+              // Jangan biarkan blur "mengosongkan" persepsi; restore fokus jika modal masih terbuka
+              // (kecuali user sengaja tap di luar / tutup modal)
+            },
             placeholder: "Cari nama...",
             autoComplete: "off",
+            autoCorrect: "off",
+            autoCapitalize: "off",
+            enterKeyHint: "search",
             style: { width: "100%", height: 38, padding: "0 12px", borderRadius: 10, border: "1px solid #cbd5e1", fontSize: 13, fontWeight: 600, outline: "none", marginBottom: 10 }
           }),
 
@@ -4604,11 +4623,27 @@ h("button", {
     isStudentAbsenOpen()
   );
   if (!canAct) return h("span", { style:{ fontSize: 14, opacity: 0.35, flexShrink: 0 } }, "🔒");
+  const markFromBelum = (status) => {
+    setStatus(name, status);
+    // Kosongkan teks cari (siap ketik nama berikutnya), fokus tetap di input biar keyboard tidak hilang
+    setBelumAbsenSearch("");
+    setTimeout(() => {
+      try {
+        if (belumSearchRef.current) {
+          belumSearchRef.current.focus({ preventScroll: true });
+          // pastikan kursor di input kosong
+          if (typeof belumSearchRef.current.setSelectionRange === "function") {
+            belumSearchRef.current.setSelectionRange(0, 0);
+          }
+        }
+      } catch {}
+    }, 30);
+  };
   return h("div", { style:{ display:"flex", gap:4, flexShrink:0 } }, [
-    h("button", { onClick: () => { setStatus(name, "HADIR"); }, title: "Hadir", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(34,197,94,.4)", background:"#f0fdf4", cursor:"pointer", fontSize:14 } }, "✅"),
-    h("button", { onClick: () => { setStatus(name, "IZIN"); }, title: "Izin", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(59,130,246,.4)", background:"#eff6ff", cursor:"pointer", fontSize:14 } }, "ℹ️"),
-    h("button", { onClick: () => { setStatus(name, "SAKIT"); }, title: "Sakit", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(168,85,247,.4)", background:"#faf5ff", cursor:"pointer", fontSize:14 } }, "🆘"),
-    h("button", { onClick: () => { setStatus(name, "ALFA"); }, title: "Alfa", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(239,68,68,.4)", background:"#fef2f2", cursor:"pointer", fontSize:14 } }, "❌")
+    h("button", { type: "button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("HADIR"), title: "Hadir", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(34,197,94,.4)", background:"#f0fdf4", cursor:"pointer", fontSize:14 } }, "✅"),
+    h("button", { type: "button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("IZIN"), title: "Izin", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(59,130,246,.4)", background:"#eff6ff", cursor:"pointer", fontSize:14 } }, "ℹ️"),
+    h("button", { type: "button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("SAKIT"), title: "Sakit", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(168,85,247,.4)", background:"#faf5ff", cursor:"pointer", fontSize:14 } }, "🆘"),
+    h("button", { type: "button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("ALFA"), title: "Alfa", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(239,68,68,.4)", background:"#fef2f2", cursor:"pointer", fontSize:14 } }, "❌")
   ]);
 })()
                   ]);
