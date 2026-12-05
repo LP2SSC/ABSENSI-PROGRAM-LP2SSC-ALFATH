@@ -64,13 +64,25 @@ const THEME_PALETTE = [
 const DEFAULT_IZIN_OPTIONS = ["Pulang","Masak","Jaga Gurfah"];
 const DEFAULT_WHATSAPP = "6285896639315";
 const ALL_DAYS = [1, 2, 3, 4, 5, 6, 0]; // fallback default semua hari
+const DEFAULT_SISWA_UI = {
+  showIzinMasal: true,
+  showBelumAbsen: true,
+  showSortirGrup: true,
+  showStatusCards: true,
+  showCariNama: true,
+  showHistoryDots: true,
+  canMarkStatus: true,
+  showSalinFormat: true
+};
+
 const DEFAULT_GENERAL = {
   header: "ABSENSI",
   kegiatan: "KEGIATAN",
   kegiatanIcon: "⬜",
   footer: "TEMPLATE",
   waNumber: DEFAULT_WHATSAPP,
-  eventLabel: "Amaliyah"
+  eventLabel: "Amaliyah",
+  enableHadirTime: false
 };
 const HARI_OPTIONS = [
   { value: 1, label: "Senin" },
@@ -81,6 +93,28 @@ const HARI_OPTIONS = [
   { value: 6, label: "Sabtu" },
   { value: 0, label: "Minggu" }
 ];
+
+function compactDaysLabel(days) {
+  if (!Array.isArray(days) || !days.length) return "-";
+  const set = new Set(days.map(Number).filter(n => n >= 0 && n <= 6));
+  if (set.size === 7) return "Setiap hari";
+  const order = [1,2,3,4,5,6,0]; // Sen..Min
+  const short = {0:"Min",1:"Sen",2:"Sel",3:"Rab",4:"Kam",5:"Jum",6:"Sab"};
+  const sorted = order.filter(d => set.has(d));
+  if (!sorted.length) return "-";
+  // Cek range kontinu di urutan kerja (abaikan wrap Minggu kecuali full)
+  let isContig = true;
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i-1] === 0 ? 7 : sorted[i-1];
+    const cur = sorted[i] === 0 ? 7 : sorted[i];
+    if (cur !== prev + 1) { isContig = false; break; }
+  }
+  if (isContig && sorted.length >= 2) {
+    return short[sorted[0]] + "-" + short[sorted[sorted.length-1]];
+  }
+  return sorted.map(d => short[d]).join("·");
+}
+
 function normalizeProgramDays(raw) {
   if (Array.isArray(raw) && raw.length) {
     const set = new Set();
@@ -152,6 +186,17 @@ function normalizeSubs(rawSubs) {
       emoji: Array.from(String(s.emoji || "")).slice(0, 4).join(""),
       days: normalizeProgramDays(s.days),
       trackGender: s.trackGender === true || s.trackGender === "true" || s.trackGender === 1,
+      enableHadirTime: s.enableHadirTime === true || s.enableHadirTime === "true" || s.enableHadirTime === 1,
+      lateAfter: (function() {
+        if (s.lateAfter == null || s.lateAfter === "") return null;
+        if (typeof s.lateAfter === "string" && s.lateAfter.indexOf(":") !== -1) {
+          const parts = s.lateAfter.split(":");
+          const hh = parseInt(parts[0], 10), mm = parseInt(parts[1], 10);
+          if (!isNaN(hh) && !isNaN(mm)) return Math.min(1439, Math.max(0, hh * 60 + mm));
+        }
+        const n = parseInt(s.lateAfter, 10);
+        return isNaN(n) ? null : Math.min(1439, Math.max(0, n));
+      })(),
       enableEvent: (() => {
         if (s.enableEvent === true || s.enableEvent === "true" || s.enableEvent === 1) return true;
         if (s.enableEvent === false || s.enableEvent === "false" || s.enableEvent === 0) return false;
@@ -176,6 +221,17 @@ function normalizeProgramConfig(raw) {
         id: String(p.id || ""),
         label: String(p.label || "").trim() || ("Program " + String(p.id || "1")),
         eventLabel: String(p.eventLabel != null ? p.eventLabel : "").trim(),
+        enableHadirTime: p.enableHadirTime === true || p.enableHadirTime === "true" || p.enableHadirTime === 1,
+        lateAfter: (function() {
+          if (p.lateAfter == null || p.lateAfter === "") return null;
+          if (typeof p.lateAfter === "string" && p.lateAfter.indexOf(":") !== -1) {
+            const parts = p.lateAfter.split(":");
+            const hh = parseInt(parts[0], 10), mm = parseInt(parts[1], 10);
+            if (!isNaN(hh) && !isNaN(mm)) return Math.min(1439, Math.max(0, hh * 60 + mm));
+          }
+          const n = parseInt(p.lateAfter, 10);
+          return isNaN(n) ? null : Math.min(1439, Math.max(0, n));
+        })(),
         subs: normalizeSubs(p.subs)
       }))
       .filter(p => p.id) };
@@ -193,7 +249,11 @@ function normalizeProgramConfig(raw) {
 }
 function getAllBatchKeys(config) {
   const keys = [];
-  (config.programs || []).forEach(p => (p.subs || []).forEach(s => keys.push(makeBatchKey(p.id, s.id))));
+  (config.programs || []).forEach(p => {
+    const subs = p.subs || [];
+    if (!subs.length) keys.push(makeBatchKey(p.id, "_none"));
+    else subs.forEach(s => keys.push(makeBatchKey(p.id, s.id)));
+  });
   return keys;
 }
 function getAllBatchEntries(config) {
@@ -216,6 +276,7 @@ function getProgramLabel(config, pId) {
   return p ? p.label : pId;
 }
 function getSubLabel(config, pId, sId) {
+  if (String(sId) === "_none") return "Umum";
   const p = (config.programs || []).find(x => x.id === pId);
   if (!p) return String(sId);
   const s = (p.subs || []).find(x => String(x.id) === String(sId));
@@ -388,13 +449,76 @@ function eachDateStr(startStr, endStr) {
   while (cur <= end) { out.push(toInputDate(cur)); cur.setDate(cur.getDate() + 1); }
   return out;
 }
-function dotColor(st) {
-  if (st === "HADIR") return "#22c55e";
+function dotColor(st, isLate) {
+  if (st === "HADIR") return isLate ? "#9ca3af" : "#22c55e";
   if (st === "IZIN") return "#3b82f6";
   if (st === "SAKIT") return "#a855f7";
   if (st === "ALFA") return "#ef4444";
   if (st === "LIBUR") return "#94a3b8";
   return "#e5e7eb";
+}
+function timeStrToMin(t) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || "").trim());
+  if (!m) return null;
+  const hh = parseInt(m[1], 10), mm = parseInt(m[2], 10);
+  if (hh > 23 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+function isHadirLate(timeStr, lateAfterMin) {
+  if (lateAfterMin == null || lateAfterMin === "") return false;
+  const tm = timeStrToMin(timeStr);
+  if (tm == null) return false;
+  return tm > Number(lateAfterMin);
+}
+function orderPath(batchKey) { return `${basePath()}/batch_${batchKey}/order`; }
+function orderModePath(batchKey) { return `${basePath()}/batch_${batchKey}/order_mode`; }
+function copyTemplatePath(batchKey) { return `${basePath()}/batch_${batchKey}/copy_template`; }
+function loadCopyTemplateLocal(batchKey) {
+  try {
+    const raw = localStorage.getItem("absensi_v2_copy_tpl_" + batchKey);
+    if (raw) {
+      const o = JSON.parse(raw);
+      if (o && typeof o === "object") return {
+        header: String(o.header || ""),
+        totals: String(o.totals || ""),
+        footer: String(o.footer || "")
+      };
+    }
+  } catch {}
+  return { header: "", totals: "", footer: "" };
+}
+function saveCopyTemplateLocal(batchKey, tpl) {
+  try {
+    localStorage.setItem("absensi_v2_copy_tpl_" + batchKey, JSON.stringify(tpl || { header: "", totals: "", footer: "" }));
+  } catch {}
+}
+function loadOrderLocal(batchKey) {
+  try {
+    const raw = localStorage.getItem("absensi_v2_order_" + batchKey);
+    if (raw) { const arr = JSON.parse(raw); if (Array.isArray(arr)) return arr; }
+  } catch {}
+  return null;
+}
+function saveOrderLocal(batchKey, arr) {
+  try {
+    if (arr) localStorage.setItem("absensi_v2_order_" + batchKey, JSON.stringify(arr));
+    else localStorage.removeItem("absensi_v2_order_" + batchKey);
+  } catch {}
+}
+function applyStudentOrder(list, orderArr, mode) {
+  const base = (list || []).map(s => String(s));
+  if (mode !== "custom" || !Array.isArray(orderArr) || !orderArr.length) {
+    return [...base].sort((a,b) => a.localeCompare(b, "id"));
+  }
+  const set = new Set(base.map(x => x.toLowerCase()));
+  const seen = new Set();
+  const out = [];
+  orderArr.forEach(n => {
+    const real = base.find(x => x.toLowerCase() === String(n).toLowerCase());
+    if (real && !seen.has(real.toLowerCase())) { out.push(real); seen.add(real.toLowerCase()); }
+  });
+  base.filter(n => !seen.has(n.toLowerCase())).sort((a,b)=>a.localeCompare(b,"id")).forEach(n => out.push(n));
+  return out;
 }
 
 /* ===================== STRING/KEY ===================== */
@@ -459,6 +583,29 @@ function saveGendersLocal(batchKey, map) {
 function gendersPath(batchKey) { return `${basePath()}/batch_${batchKey}/genders`; }
 function liburPath(batchKey) { return `${basePath()}/batch_${batchKey}/libur`; }
 function roomLiburPath() { return `${basePath()}/meta/libur_dates`; }
+function groupsPath(batchKey) { return `${basePath()}/batch_${batchKey}/groups`; }
+function loadGroupsLocal(batchKey) {
+  try {
+    const raw = localStorage.getItem("absensi_v2_groups_" + batchKey);
+    if (raw) { const obj = JSON.parse(raw); if (obj && typeof obj === "object") return obj; }
+  } catch {}
+  return {};
+}
+function saveGroupsLocal(batchKey, map) {
+  try { localStorage.setItem("absensi_v2_groups_" + batchKey, JSON.stringify(map || {})); } catch {}
+}
+function loadCustomGroupsLocal(roomCode) {
+  try {
+    const raw = localStorage.getItem("absensi_v2_custom_groups_" + (roomCode || "_legacy"));
+    if (raw) { const arr = JSON.parse(raw); if (Array.isArray(arr)) return arr; }
+  } catch {}
+  return [];
+}
+function saveCustomGroupsLocal(roomCode, list) {
+  try { localStorage.setItem("absensi_v2_custom_groups_" + (roomCode || "_legacy"), JSON.stringify(list || [])); } catch {}
+}
+const GROUP_COLORS = ["#2563eb","#16a34a","#d97706","#dc2626","#7c3aed","#0891b2","#db2777","#059669"];
+
 function loadConfigLocal(roomCode) {
   try {
     const key = "absensi_v2_config_" + (roomCode || "_legacy");
@@ -482,7 +629,8 @@ function loadGeneralLocal(roomCode) {
         kegiatanIcon: String(v.kegiatanIcon || DEFAULT_GENERAL.kegiatanIcon),
         footer: String(v.footer || DEFAULT_GENERAL.footer),
         waNumber: String(v.waNumber || DEFAULT_GENERAL.waNumber),
-        eventLabel: String(v.eventLabel != null ? v.eventLabel : DEFAULT_GENERAL.eventLabel)
+        eventLabel: String(v.eventLabel != null ? v.eventLabel : DEFAULT_GENERAL.eventLabel),
+        enableHadirTime: v.enableHadirTime === true || v.enableHadirTime === "true" || v.enableHadirTime === 1
       };
     }
   } catch {}
@@ -713,17 +861,27 @@ function AbsensiApp() {
   const sub = subOfBatch(batchKey);
 
   const [students, setStudents] = useState(() => loadStudentsLocal(batchKey));
-  const [genders, setGenders] = useState(() => loadGendersLocal(batchKey));
+    const [genders, setGenders] = useState(() => loadGendersLocal(batchKey));
+  const [studentGroups, setStudentGroups] = useState(() => loadGroupsLocal(batchKey));
+  const [customGroups, setCustomGroups] = useState(() => loadCustomGroupsLocal(roomCode));
+  const [customGroupsDraft, setCustomGroupsDraft] = useState(() => loadCustomGroupsLocal(roomCode));
   const [date, setDate] = useState(() => wibToday());
   const [attendance, setAttendance] = useState({});
   const [izinReasons, setIzinReasons] = useState({});
+  const [hadirTimes, setHadirTimes] = useState({});
+  const [hadirLate, setHadirLate] = useState({}); // name -> true if late
+  const [hadirTimePopup, setHadirTimePopup] = useState(null); // { name }
+  const [hadirTimeTemp, setHadirTimeTemp] = useState("");
+  const [orderMode, setOrderMode] = useState("az"); // global: az | custom (Firebase)
+  const [studentOrder, setStudentOrder] = useState([]);
+  const skipOrderSave = useRef(true); // cegah write balik saat load dari FB
+  const [showSalinFormat2Menu, setShowSalinFormat2Menu] = useState(false);
   const [loadingFb, setLoadingFb] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [previewText, setPreviewText] = useState("");
   const [previewFormat, setPreviewFormat] = useState("1");
   const [historyMap, setHistoryMap] = useState({});
-  const [monthDominantMap, setMonthDominantMap] = useState({}); // { name: { st, pct, count, total } }
   const [showDashboard, setShowDashboard] = useState(false);
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [dashboardData, setDashboardData] = useState(null);
@@ -732,9 +890,20 @@ function AbsensiApp() {
   const [dashWholeMonth, setDashWholeMonth] = useState(true);
   const [dashWeeks, setDashWeeks] = useState([1,2,3,4]);
   const [dashBatchKey, setDashBatchKey] = useState(() => batchKey);
+  const [exportSelectedKeys, setExportSelectedKeys] = useState({}); // batchKey -> true
+  const [showExportPicker, setShowExportPicker] = useState(false);
   const [showSalinRekapMenu, setShowSalinRekapMenu] = useState(false);
   const [showBelumAbsen, setShowBelumAbsen] = useState(false);
-const [belumAbsenSearch, setBelumAbsenSearch] = useState("");
+  const [belumAbsenSearch, setBelumAbsenSearch] = useState("");
+  const [showGroupAbsen, setShowGroupAbsen] = useState(false);
+  const [groupAbsenSearch, setGroupAbsenSearch] = useState("");
+  const [groupAbsenFilter, setGroupAbsenFilter] = useState("all"); // all | groupId | none
+  const [copyTemplate, setCopyTemplate] = useState(() => loadCopyTemplateLocal(batchKey));
+  const [showCopyTemplate, setShowCopyTemplate] = useState(false);
+  const [siswaUi, setSiswaUi] = useState(() => ({ ...DEFAULT_SISWA_UI }));
+  const [siswaUiDraft, setSiswaUiDraft] = useState(() => ({ ...DEFAULT_SISWA_UI }));
+  const [copyTplDraft, setCopyTplDraft] = useState({ header: "", totals: "", footer: "" });
+  const skipCopyTplSave = useRef(true);
 const [statusListModal, setStatusListModal] = useState(null);
 const [statusListSearch, setStatusListSearch] = useState("");
 const [salinRekapRange, setSalinRekapRange] = useState("1w");
@@ -760,12 +929,14 @@ const [salinRekapYear, setSalinRekapYear] = useState(() => new Date().getFullYea
   const [deleteRoomStep, setDeleteRoomStep] = useState(0);
   const [deleteRoomTyped, setDeleteRoomTyped] = useState("");
   const [deleteRoomMode, setDeleteRoomMode] = useState("all");
-  const [liburMap, setLiburMap] = useState({}); // { "YYYY-MM-DD": true } for current batch or room-level
+  const [liburMap, setLiburMap] = useState({});
   const [showLiburConfirm, setShowLiburConfirm] = useState(false);
-  const [incompleteWarning, setIncompleteWarning] = useState(null); // { count, dates, samples }
+  const [incompleteWarning, setIncompleteWarning] = useState(null);
   const [showIncompleteModal, setShowIncompleteModal] = useState(false);
+  const [monthDominantMap, setMonthDominantMap] = useState({});
   const backfillDoneRef = useRef("");
   const incompleteCheckedRef = useRef("");
+  const belumSearchRef = useRef(null);
   const [autoOpenMin, setAutoOpenMin] = useState(DEFAULT_AUTO_OPEN_MIN);
   const [autoResetMin, setAutoResetMin] = useState(DEFAULT_AUTO_RESET_MIN);
   const [autoResetEnabled, setAutoResetEnabled] = useState(false);
@@ -816,6 +987,7 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
   const [defaultConfirm, setDefaultConfirm] = useState(false);
   const [alfaConfirm, setAlfaConfirm] = useState(false);
   const [showSalinProMenu, setShowSalinProMenu] = useState(false);
+  const [showSalinLocalMenu, setShowSalinLocalMenu] = useState(false);
   const [isOnline, setIsOnline] = useState(typeof navigator !== "undefined" ? navigator.onLine : true);
   const [saveStatus, setSaveStatus] = useState("idle");
   const [lastSavedAt, setLastSavedAt] = useState(null);
@@ -842,7 +1014,6 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
   const [editRows, setEditRows] = useState([]);
   const [editSaving, setEditSaving] = useState(false);
   const searchInputRef = useRef(null);
-  const belumSearchRef = useRef(null);
 
   const toast = (msg) => { setToastMsg(msg); setToastVisible(true); setTimeout(() => setToastVisible(false), 2800); };
   const dateStr = toInputDate(date);
@@ -850,16 +1021,27 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
   const currentProgramObj = (programConfig.programs || []).find(x => x.id === program);
   const currentSubs = (currentProgramObj && currentProgramObj.subs) || [];
   const hasSubs = currentSubs.length > 0;
-  const subExists = currentSubs.find(s => String(s.id) === String(sub));
-  const validSub = hasSubs && !!subExists;
+  const subExists = hasSubs ? currentSubs.find(s => String(s.id) === String(sub)) : null;
+  // Program tanpa sub tetap valid (batch key P1__none) supaya dashboard/anggota/absen langsung bisa dipakai
+  const validSub = hasSubs ? !!subExists : (String(sub) === "_none" || !hasSubs);
 
   const theme = getProgramTheme(programConfig, program);
   const programLabel = getProgramLabel(programConfig, program);
-  const subLabel = validSub ? getSubLabel(programConfig, program, sub) : "—";
-  const batchLabel = validSub ? `${programLabel} · ${subLabel}` : programLabel;
+  const subLabel = hasSubs && subExists ? getSubLabel(programConfig, program, sub) : (hasSubs ? "—" : "Umum");
+  const batchLabel = hasSubs && subExists ? `${programLabel} · ${subLabel}` : programLabel;
   const allBatchKeys = useMemo(() => getAllBatchKeys(programConfig), [programConfig]);
   const allBatchEntries = useMemo(() => getAllBatchEntries(programConfig), [programConfig]);
-  const list = validSub ? students : [];
+  const list = useMemo(() => {
+    if (!validSub) return [];
+    const ordered = applyStudentOrder(students, studentOrder, orderMode);
+    const unmarked = [];
+    const marked = [];
+    ordered.forEach(n => {
+      if (normalizeStatus(attendance[n])) marked.push(n);
+      else unmarked.push(n);
+    });
+    return unmarked.concat(marked);
+  }, [validSub, students, studentOrder, orderMode, attendance]);
 
   const currentSchedule = useMemo(
     () => resolveScheduleForBatch(batchKey, subSchedules, autoOpenMin, autoResetMin, autoResetEnabled, date.getDay()),
@@ -890,6 +1072,16 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
     const s = p && (p.subs || []).find(x => String(x.id) === String(sub));
     return !!(s && s.enableEvent);
   }, [programConfig, program, sub, validSub]);
+
+  const currentLateAfter = useMemo(() => {
+    const p = (programConfig.programs || []).find(x => x.id === program);
+    if (!p) return null;
+    const subs = p.subs || [];
+    if (!subs.length || String(sub) === "_none") return p.lateAfter != null ? p.lateAfter : null;
+    const s = subs.find(x => String(x.id) === String(sub));
+    if (s && s.lateAfter != null) return s.lateAfter;
+    return p.lateAfter != null ? p.lateAfter : null;
+  }, [programConfig, program, sub]);
 
   const isDateActiveForCurrentSub = (d = date) => {
     const ds = toInputDate(d);
@@ -1009,6 +1201,8 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
     const rc = db.ref(metaPath("program_config"));
     const rg = db.ref(metaPath("general_settings"));
     const ri = db.ref(metaPath("izin_options"));
+    const rsu = db.ref(metaPath("siswa_ui"));
+    const rcg = db.ref(metaPath("custom_groups"));
     const onC = rc.on("value", snap => {
       const v = snap.val();
       if (v && typeof v === "object") { const norm = normalizeProgramConfig(v); setProgramConfig(norm); saveConfigLocal(roomCode, norm); }
@@ -1020,7 +1214,8 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
           header: String(v.header || DEFAULT_GENERAL.header), kegiatan: String(v.kegiatan || DEFAULT_GENERAL.kegiatan),
           kegiatanIcon: String(v.kegiatanIcon || DEFAULT_GENERAL.kegiatanIcon), footer: String(v.footer || DEFAULT_GENERAL.footer),
           waNumber: String(v.waNumber || DEFAULT_GENERAL.waNumber),
-          eventLabel: String(v.eventLabel != null ? v.eventLabel : DEFAULT_GENERAL.eventLabel)
+          eventLabel: String(v.eventLabel != null ? v.eventLabel : DEFAULT_GENERAL.eventLabel),
+          enableHadirTime: v.enableHadirTime === true || v.enableHadirTime === "true" || v.enableHadirTime === 1
         };
         setGeneralSettings(merged); saveGeneralLocal(roomCode, merged);
       }
@@ -1029,7 +1224,34 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
       const v = snap.val();
       if (Array.isArray(v) && v.length) { setIzinOptions(v); saveIzinOptionsLocal(roomCode, v); }
     });
-    return () => { rc.off("value", onC); rg.off("value", onG); ri.off("value", onI); };
+    const onSU = rsu.on("value", snap => {
+      const v = snap.val();
+      const merged = { ...DEFAULT_SISWA_UI };
+      if (v && typeof v === "object") {
+        Object.keys(DEFAULT_SISWA_UI).forEach(k => {
+          if (v[k] === false || v[k] === "false" || v[k] === 0) merged[k] = false;
+          else if (v[k] === true || v[k] === "true" || v[k] === 1) merged[k] = true;
+        });
+      }
+      setSiswaUi(merged);
+      setSiswaUiDraft(merged);
+    });
+    const onCG = rcg.on("value", snap => {
+      const v = snap.val();
+      let arr = [];
+      if (Array.isArray(v)) arr = v;
+      else if (v && typeof v === "object") arr = Object.keys(v).sort().map(k => v[k]);
+      arr = arr.filter(x => x && x.id && x.label).map(x => ({
+        id: String(x.id),
+        label: String(x.label || "").trim(),
+        emoji: String(x.emoji || "").slice(0, 4),
+        color: String(x.color || GROUP_COLORS[0])
+      }));
+      setCustomGroups(arr);
+      setCustomGroupsDraft(arr);
+      saveCustomGroupsLocal(roomCode, arr);
+    });
+    return () => { rc.off("value", onC); rg.off("value", onG); ri.off("value", onI); rcg.off("value", onCG); rsu.off("value", onSU); };
   }, [roomCode]);
 
   useEffect(() => {
@@ -1099,7 +1321,7 @@ useEffect(() => {
       if (lastWibDateRef.current === today) return;
       lastWibDateRef.current = today;
       skipNextSave.current = true;
-setDate(wibToday()); setAttendance({}); setIzinReasons({});
+setDate(wibToday()); setAttendance({}); setIzinReasons({}); setHadirTimes({});
       setUndoStack([]); setRedoStack([]); dirtyRef.current.clear();
       setTimeout(() => { skipNextSave.current = false; }, 300);
       toast("🌅 Hari baru (" + today + ")");
@@ -1120,6 +1342,9 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
   // biar user tidak melihat data lama
   setShowBelumAbsen(false);
   setBelumAbsenSearch("");
+  setShowGroupAbsen(false);
+  setGroupAbsenSearch("");
+  setGroupAbsenFilter("all");
 }, [dateStr, batchKey, roomCode]);
 
   useEffect(() => {
@@ -1159,7 +1384,6 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
       const sObj = pObj && (pObj.subs || []).find(x => String(x.id) === String(sId));
       const subDays = (sObj && Array.isArray(sObj.days) && sObj.days.length) ? sObj.days : ALL_DAYS;
       if (!subDays.includes(targetDow)) continue;
-      // Cek libur batch
       try {
         const libSnap = await db.ref(liburPath(ent.key)).once("value");
         const libVal = libSnap.val() || {};
@@ -1218,14 +1442,12 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
       const liburGlobal = roomLibSnap.val() || {};
       const wib = getWibParts();
       const today = wib.dateStr;
-      // 1) Backfill hari kemarin jika masih kosong (aturan baru)
       const yest = dateOffsetStr(wibToday(), -1);
       if (backfillDoneRef.current !== roomCode + "|" + today) {
         const rY = await fillAlfaForDate(yest, true, freshOpen, freshClose, freshEnabled, freshSubSchedules, liburGlobal);
         if (rY.totalFilled > 0) toast("✅ Backfill kemarin — " + rY.totalFilled + " ditandai ALFA");
         backfillDoneRef.current = roomCode + "|" + today;
       }
-      // 2) Auto-alfa hari ini setelah jam tutup
       const rT = await fillAlfaForDate(today, false, freshOpen, freshClose, freshEnabled, freshSubSchedules, liburGlobal);
       if (rT.touchedCurrent && validSubRef.current) {
         skipNextSave.current = true;
@@ -1481,6 +1703,8 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
     setConfigDraft(normalizeProgramConfig(JSON.parse(JSON.stringify(programConfig))));
     setGeneralDraft({ ...generalSettings });
     setIzinDraft([...izinOptions]);
+    setCustomGroupsDraft((customGroups || []).map(g => ({ ...g })));
+    setSiswaUiDraft({ ...DEFAULT_SISWA_UI, ...(siswaUi || {}) });
     setNewIzinDraft("");
     setShowSettings(true);
   };
@@ -1510,7 +1734,15 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
       })
     }));
   };
-  const draftToggleSubEnableEvent = (pId, subId) => {
+  const draftToggleSubEnableHadirTime = (pId, subId) => {
+    setConfigDraft(prev => ({
+      programs: (prev.programs || []).map(p => p.id === pId ? {
+        ...p,
+        subs: (p.subs || []).map(s => String(s.id) === String(subId) ? { ...s, enableHadirTime: !s.enableHadirTime } : s)
+      } : p)
+    }));
+  };
+    const draftToggleSubEnableEvent = (pId, subId) => {
     setConfigDraft(prev => ({
       programs: (prev.programs || []).map(p => {
         if (p.id !== pId) return p;
@@ -1527,7 +1759,7 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
         if (p.id !== pId) return p;
         const subs = [...(p.subs || [])];
         const id = nextSubId(subs);
-        subs.push({ id, label: "Sub " + id, emoji: "", days: [...ALL_DAYS], trackGender: false, enableEvent: false, amaliyah: {} });
+        subs.push({ id, label: "Sub " + id, emoji: "", days: [...ALL_DAYS], trackGender: false, enableHadirTime: false, enableEvent: false, amaliyah: {} });
         return { ...p, subs };
       })
     }));
@@ -1595,6 +1827,8 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
           emoji: Array.from(String(s.emoji || "")).slice(0, 4).join(""),
           days: normalizeProgramDays(s.days),
           trackGender: s.trackGender === true,
+          enableHadirTime: s.enableHadirTime === true,
+          lateAfter: s.lateAfter != null && s.lateAfter !== "" ? s.lateAfter : null,
           enableEvent: s.enableEvent === true,
           amaliyah: normalizeAmaliyah(s.amaliyah)
         })).filter(s => s.id);
@@ -1602,6 +1836,8 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
           id: String(p.id),
           label: String(p.label || "").trim() || ("Program " + p.id),
           eventLabel: String(p.eventLabel || "").trim(),
+          enableHadirTime: p.enableHadirTime === true,
+          lateAfter: p.lateAfter != null && p.lateAfter !== "" ? p.lateAfter : null,
           subs
         });
       }
@@ -1613,11 +1849,25 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
         kegiatan: String(generalDraft.kegiatan || "").trim() || DEFAULT_GENERAL.kegiatan,
         kegiatanIcon: String(generalDraft.kegiatanIcon || "").trim() || DEFAULT_GENERAL.kegiatanIcon,
         footer: String(generalDraft.footer || "").trim() || DEFAULT_GENERAL.footer,
-        waNumber: String(generalDraft.waNumber || "").trim().replace(/[^\d]/g, "") || DEFAULT_GENERAL.waNumber
+        waNumber: String(generalDraft.waNumber || "").trim().replace(/[^\d]/g, "") || DEFAULT_GENERAL.waNumber,
+        enableHadirTime: !!(generalDraft && generalDraft.enableHadirTime)
       };
       await db.ref(metaPath("program_config")).set(clean);
       await db.ref(metaPath("general_settings")).set(cleanGeneral);
       await db.ref(metaPath("izin_options")).set(cleanIzin);
+      const cleanGroups = (customGroupsDraft || []).filter(g => g && g.id && String(g.label || "").trim()).map((g, i) => ({
+        id: String(g.id),
+        label: String(g.label).trim(),
+        emoji: String(g.emoji || "").slice(0, 4),
+        color: String(g.color || GROUP_COLORS[i % GROUP_COLORS.length])
+      }));
+      await db.ref(metaPath("custom_groups")).set(cleanGroups);
+      setCustomGroups(cleanGroups);
+      saveCustomGroupsLocal(roomCode, cleanGroups);
+      const cleanSiswa = { ...DEFAULT_SISWA_UI, ...(siswaUiDraft || {}) };
+      Object.keys(DEFAULT_SISWA_UI).forEach(k => { cleanSiswa[k] = !!(siswaUiDraft && siswaUiDraft[k]); });
+      await db.ref(metaPath("siswa_ui")).set(cleanSiswa);
+      setSiswaUi(cleanSiswa);
       const snapshot = JSON.parse(JSON.stringify(clean));
       setProgramConfig(snapshot); setGeneralSettings(cleanGeneral); setIzinOptions(cleanIzin);
       saveConfigLocal(roomCode, snapshot); saveGeneralLocal(roomCode, cleanGeneral); saveIzinOptionsLocal(roomCode, cleanIzin);
@@ -1628,15 +1878,17 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
   };
 
   useEffect(() => {
-    if (!validSub) { setStudents([]); setGenders({}); setLoadingFb(false); studentsLoadedFor.current = null; return; }
+    if (!validSub) { setStudents([]); setGenders({}); setStudentGroups({}); setLoadingFb(false); studentsLoadedFor.current = null; return; }
     studentsLoadedFor.current = null;
     setLoadingFb(true); skipNextSave.current = true; dirtyRef.current.clear();
     const local = loadStudentsLocal(batchKey);
     setStudents(local);
     setGenders(loadGendersLocal(batchKey));
+    setStudentGroups(loadGroupsLocal(batchKey));
     const ref = db.ref(studentsPath(batchKey));
     const gRef = db.ref(gendersPath(batchKey));
-    Promise.all([ref.once("value"), gRef.once("value")]).then(([snap, gSnap]) => {
+    const grRef = db.ref(groupsPath(batchKey));
+    Promise.all([ref.once("value"), gRef.once("value"), grRef.once("value")]).then(([snap, gSnap, grSnap]) => {
       const val = snap.val();
       if (Array.isArray(val) && val.length) {
         const sorted = val.map(s => String(s).trim()).filter(Boolean).sort((a,b) => a.localeCompare(b,"id"));
@@ -1645,6 +1897,9 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({});
       const gVal = gSnap.val();
       const gMap = (gVal && typeof gVal === "object") ? gVal : {};
       setGenders(gMap); saveGendersLocal(batchKey, gMap);
+      const grVal = grSnap.val();
+      const grMap = (grVal && typeof grVal === "object") ? grVal : {};
+      setStudentGroups(grMap); saveGroupsLocal(batchKey, grMap);
       studentsLoadedFor.current = batchKey;
       setStudentsLoadedTick(t => t + 1);
     }).catch(() => {
@@ -1675,8 +1930,7 @@ useEffect(() => { allBatchEntriesRef.current = allBatchEntries; }, [allBatchEntr
         if (cancelled) return;
         const b = bSnap.val() || {};
         const r = rSnap.val() || {};
-        const merged = { ...r, ...b };
-        setLiburMap(merged);
+        setLiburMap({ ...r, ...b });
       } catch { if (!cancelled) setLiburMap({}); }
     })();
     return () => { cancelled = true; };
@@ -1693,7 +1947,7 @@ useEffect(() => { allBatchEntriesRef.current = allBatchEntries; }, [allBatchEntr
       try {
         const today = wibToday();
         const start = dateOffsetStr(today, -30);
-        const end = dateOffsetStr(today, -1); // exclude today
+        const end = dateOffsetStr(today, -1);
         const dates = eachDateStr(start, end);
         let incompleteCount = 0;
         const sampleDates = [];
@@ -1707,7 +1961,6 @@ useEffect(() => { allBatchEntriesRef.current = allBatchEntries; }, [allBatchEntr
             const sObj = pObj && (pObj.subs || []).find(x => String(x.id) === String(sId));
             const subDays = (sObj && Array.isArray(sObj.days) && sObj.days.length) ? sObj.days : ALL_DAYS;
             if (!subDays.includes(dow)) continue;
-            // skip if libur
             try {
               const ls = await db.ref(liburPath(ent.key) + "/" + ds).once("value");
               if (ls.val()) continue;
@@ -1729,7 +1982,7 @@ useEffect(() => { allBatchEntriesRef.current = allBatchEntries; }, [allBatchEntr
             if (marked < names.length) {
               incompleteCount++;
               if (sampleDates.length < 5) sampleDates.push(ds + " · " + (ent.label || ent.key));
-              break; // count once per date
+              break;
             }
           }
         }
@@ -1741,9 +1994,8 @@ useEffect(() => { allBatchEntriesRef.current = allBatchEntries; }, [allBatchEntr
     return () => { cancelled = true; };
   }, [isAdmin, roomCode, scheduleReady, allBatchEntries, programConfig]);
 
-
 useEffect(() => {
-    if (!validSub) { setAttendance({}); setIzinReasons({}); setLoadingFb(false); return; }
+    if (!validSub) { setAttendance({}); setIzinReasons({}); setHadirTimes({}); setLoadingFb(false); return; }
     if (studentsLoadedFor.current !== batchKey) return;
     const loadKey = batchKey + "|" + dateStr + "|" + studentsLoadedTick;
     if (attendanceLoadedKey.current === loadKey) return;
@@ -1752,22 +2004,31 @@ useEffect(() => {
     const studs = studentsRef.current || [];
     db.ref(attendancePath(batchKey, dateStr)).once("value").then(snap => {
       const val = snap.val() || {};
-      const att = {}, reasons = {};
+      const att = {}, reasons = {}, times = {}, lates = {};
       Object.keys(val).forEach(rawKey => {
         const name = fromFbKey(rawKey);
         const item = val[rawKey];
-        if (item && typeof item === "object") { att[name] = normalizeStatus(item.status); reasons[name] = item.reason || ""; }
-        else if (typeof item === "string") { att[name] = normalizeStatus(item); reasons[name] = ""; }
+        if (item && typeof item === "object") {
+          att[name] = normalizeStatus(item.status);
+          reasons[name] = item.reason || "";
+          if (item.time) times[name] = String(item.time);
+          if (item.late === true || item.late === "true" || item.late === 1) lates[name] = true;
+        } else if (typeof item === "string") { att[name] = normalizeStatus(item); reasons[name] = ""; }
       });
-      const na = {}, nr = {};
-      studs.forEach(n => { na[n] = att[n] !== undefined ? normalizeStatus(att[n]) : null; nr[n] = reasons[n] !== undefined ? reasons[n] : ""; });
-      setAttendance(na); setIzinReasons(nr);
+      const na = {}, nr = {}, nt = {}, nl = {};
+      studs.forEach(n => {
+        na[n] = att[n] !== undefined ? normalizeStatus(att[n]) : null;
+        nr[n] = reasons[n] !== undefined ? reasons[n] : "";
+        if (times[n]) nt[n] = times[n];
+        if (lates[n]) nl[n] = true;
+      });
+      setAttendance(na); setIzinReasons(nr); setHadirTimes(nt); setHadirLate(nl);
       setLoadingFb(false); dirtyRef.current.clear();
       setTimeout(() => { skipNextSave.current = false; }, 120);
       }).catch(() => {
     const e = {}, er = {};
     studs.forEach(n => { e[n] = null; er[n] = ""; });
-    setAttendance(e); setIzinReasons(er);
+    setAttendance(e); setIzinReasons(er); setHadirTimes({});
     setLoadingFb(false); dirtyRef.current.clear();
     setTimeout(() => { skipNextSave.current = false; }, 120);
   });
@@ -1786,6 +2047,86 @@ useEffect(() => {
     saveGendersLocal(batchKey, genders);
     db.ref(gendersPath(batchKey)).set(genders || {}).catch(() => {});
   }, [genders, batchKey, validSub]);
+
+  useEffect(() => {
+    if (!validSub) return;
+    if (studentsLoadedFor.current !== batchKey) return;
+    saveGroupsLocal(batchKey, studentGroups);
+    db.ref(groupsPath(batchKey)).set(studentGroups || {}).catch(() => {});
+  }, [studentGroups, batchKey, validSub]);
+
+
+  // Template salin per-sub (global Firebase)
+  useEffect(() => {
+    if (!validSub || !batchKey) {
+      skipCopyTplSave.current = true;
+      setCopyTemplate({ header: "", totals: "", footer: "" });
+      return;
+    }
+    skipCopyTplSave.current = true;
+    const ref = db.ref(copyTemplatePath(batchKey));
+    const onVal = ref.on("value", snap => {
+      const v = snap.val();
+      skipCopyTplSave.current = true;
+      const tpl = (v && typeof v === "object")
+        ? { header: String(v.header || ""), totals: String(v.totals || ""), footer: String(v.footer || "") }
+        : { header: "", totals: "", footer: "" };
+      setCopyTemplate(tpl);
+      saveCopyTemplateLocal(batchKey, tpl);
+      setTimeout(() => { skipCopyTplSave.current = false; }, 150);
+    });
+    return () => { ref.off("value", onVal); };
+  }, [batchKey, validSub]);
+
+  // ===== Urutan GLOBAL (Firebase) — semua device/user lihat sama =====
+  useEffect(() => {
+    if (!validSub || !batchKey) {
+      skipOrderSave.current = true;
+      setOrderMode("az");
+      setStudentOrder([]);
+      return;
+    }
+    skipOrderSave.current = true;
+    const oRef = db.ref(orderPath(batchKey));
+    const mRef = db.ref(orderModePath(batchKey));
+    const onOrder = oRef.on("value", snap => {
+      const v = snap.val();
+      skipOrderSave.current = true;
+      if (Array.isArray(v) && v.length) {
+        setStudentOrder(v.map(x => String(x)));
+        saveOrderLocal(batchKey, v);
+      } else {
+        setStudentOrder([]);
+      }
+      setTimeout(() => { skipOrderSave.current = false; }, 150);
+    });
+    const onMode = mRef.on("value", snap => {
+      const v = snap.val();
+      skipOrderSave.current = true;
+      if (v === "custom" || v === "az") setOrderMode(v);
+      else setOrderMode("az");
+      setTimeout(() => { skipOrderSave.current = false; }, 150);
+    });
+    return () => {
+      oRef.off("value", onOrder);
+      mRef.off("value", onMode);
+    };
+  }, [batchKey, validSub]);
+
+  // Simpan ke Firebase saat admin ubah (global)
+  useEffect(() => {
+    if (!validSub) return;
+    if (studentsLoadedFor.current !== batchKey) return;
+    if (skipOrderSave.current) return;
+    db.ref(orderModePath(batchKey)).set(orderMode === "custom" ? "custom" : "az").catch(() => {});
+    if (orderMode === "custom" && studentOrder && studentOrder.length) {
+      saveOrderLocal(batchKey, studentOrder);
+      db.ref(orderPath(batchKey)).set(studentOrder).catch(() => {});
+    } else if (orderMode === "az") {
+      // mode A-Z: hapus order array opsional biar jelas, atau biarkan (display tetap A-Z)
+      // jangan hapus array supaya custom bisa kembali tanpa atur ulang
+    }
+  }, [studentOrder, orderMode, batchKey, validSub]);
 
   useEffect(() => {
     if (!validSub) return;
@@ -1823,13 +2164,13 @@ useEffect(() => {
     });
   }, [attendance, dateStr, students, loadingFb, validSub]);
 
-  // Persentase status dominan bulan berjalan (bukan digabung bulan lalu)
+  // Persentase status dominan bulan berjalan
   useEffect(() => {
     if (!validSub || !roomCode || !students.length) { setMonthDominantMap({}); return; }
     let cancelled = false;
     (async () => {
       try {
-        const now = date; // follow selected date's month
+        const now = date;
         const y = now.getFullYear();
         const m = now.getMonth();
         const daysInMonth = new Date(y, m + 1, 0).getDate();
@@ -1837,11 +2178,9 @@ useEffect(() => {
         const dates = [];
         for (let d = 1; d <= daysInMonth; d++) {
           const ds = y + "-" + String(m + 1).padStart(2, "0") + "-" + String(d).padStart(2, "0");
-          // only count up to today if current month
           if (ds > todayStr && y === new Date().getFullYear() && m === new Date().getMonth()) break;
           dates.push(ds);
         }
-        // also respect sub active days + skip libur
         let liburDays = {};
         try {
           const ls = await db.ref(liburPath(batchKey)).once("value");
@@ -1850,16 +2189,13 @@ useEffect(() => {
         const pObj = (programConfig.programs || []).find(x => x.id === program);
         const sObj = pObj && (pObj.subs || []).find(x => String(x.id) === String(sub));
         const subDays = (sObj && Array.isArray(sObj.days) && sObj.days.length) ? sObj.days : ALL_DAYS;
-
         const activeDates = dates.filter(ds => {
           if (liburDays[ds]) return false;
           const [yy, mm, dd] = ds.split("-").map(Number);
           return subDays.includes(new Date(yy, mm - 1, dd).getDay());
         });
-
-        const tallies = {}; // name -> { HADIR:0, SAKIT:0, IZIN:0, ALFA:0, total:0 }
+        const tallies = {};
         students.forEach(n => { tallies[n] = { HADIR:0, SAKIT:0, IZIN:0, ALFA:0, total:0 }; });
-
         await Promise.all(activeDates.map(async ds => {
           try {
             const snap = await db.ref(attendancePath(batchKey, ds)).once("value");
@@ -1869,7 +2205,6 @@ useEffect(() => {
               let st = null;
               if (item && typeof item === "object") st = normalizeStatus(item.status);
               else if (typeof item === "string") st = normalizeStatus(item);
-              // live override for today
               if (ds === dateStr && attendance[n]) st = normalizeStatus(attendance[n]);
               if (st && tallies[n] && tallies[n][st] !== undefined) {
                 tallies[n][st]++;
@@ -1878,7 +2213,6 @@ useEffect(() => {
             });
           } catch {}
         }));
-
         if (cancelled) return;
         const out = {};
         Object.keys(tallies).forEach(n => {
@@ -1888,15 +2222,19 @@ useEffect(() => {
           ["HADIR","SAKIT","IZIN","ALFA"].forEach(k => {
             if (t[k] > bestC) { bestC = t[k]; best = k; }
           });
-          const pct = Math.round((bestC / t.total) * 100);
-          out[n] = { st: best, pct, count: bestC, total: t.total, color: STATUS[best] ? STATUS[best].solid : "#64748b" };
+          out[n] = {
+            st: best,
+            pct: Math.round((bestC / t.total) * 100),
+            count: bestC,
+            total: t.total,
+            color: STATUS[best] ? STATUS[best].solid : "#64748b"
+          };
         });
         setMonthDominantMap(out);
       } catch { if (!cancelled) setMonthDominantMap({}); }
     })();
     return () => { cancelled = true; };
   }, [validSub, roomCode, batchKey, students, dateStr, program, sub, programConfig, attendance]);
-
 
   useEffect(() => {
     if (loadingFb || skipNextSave.current) return;
@@ -1910,14 +2248,20 @@ useEffect(() => {
     dirtyNames.forEach(name => {
       const key = toFbKey(name);
       const st = normalizeStatus(attendance[name]);
-      if (st) updates[key] = { status: st, reason: st === "IZIN" ? (izinReasons[name] || "") : "" };
-      else updates[key] = null;
+      if (st) {
+        const obj = { status: st, reason: st === "IZIN" ? (izinReasons[name] || "") : "" };
+        if (st === "HADIR" && hadirTimes[name]) {
+          obj.time = hadirTimes[name];
+          if (hadirLate[name]) obj.late = true;
+        }
+        updates[key] = obj;
+      } else updates[key] = null;
     });
     if (!Object.keys(updates).length) { setSyncing(false); setSaveStatus("saved"); return; }
     db.ref(attendancePath(batchKey, dateStr)).update(updates).then(() => {
       setSyncing(false); setSaveStatus("saved"); setLastSavedAt(new Date());
     }).catch(() => { setSyncing(false); setSaveStatus("error"); toast("⚠️ Gagal simpan"); });
-  }, [attendance, izinReasons, dateStr, students, loadingFb, batchKey, validSub]);
+  }, [attendance, izinReasons, hadirTimes, hadirLate, dateStr, students, loadingFb, batchKey, validSub]);
 
   const counts = useMemo(() => {
     const c = { HADIR:0, SAKIT:0, IZIN:0, ALFA:0, LIBUR:0, HADIR_L:0, HADIR_P:0 };
@@ -2037,11 +2381,39 @@ useEffect(() => {
   () => list.filter(n => !normalizeStatus(attendance[n])),
   [list, attendance]
 );
+useEffect(() => {
+  // Tutup modal Belum Absen otomatis kalau sudah tidak ada yang belum absen
+  if (showBelumAbsen && list.length > 0 && belumAbsenList.length === 0) {
+    setShowBelumAbsen(false);
+    toast("✅ Semua sudah diabsen");
+  }
+}, [belumAbsenList.length, showBelumAbsen, list.length]);
 const belumAbsenFiltered = useMemo(() => {
   const q = belumAbsenSearch.trim().toLowerCase();
   if (!q) return belumAbsenList;
   return belumAbsenList.filter(n => n.toLowerCase().includes(q));
 }, [belumAbsenList, belumAbsenSearch]);
+
+  const groupAbsenList = useMemo(() => {
+    // Hanya yang BELUM absen — setelah absen nama hilang (mirip Belum Absen)
+    const base = list.filter(n => !normalizeStatus(attendance[n]));
+    if (groupAbsenFilter === "all") return base;
+    if (groupAbsenFilter === "none") {
+      return base.filter(n => !studentGroups[n] || !(customGroups || []).find(cg => String(cg.id) === String(studentGroups[n])));
+    }
+    return base.filter(n => String(studentGroups[n] || "") === String(groupAbsenFilter));
+  }, [list, studentGroups, customGroups, groupAbsenFilter, attendance]);
+
+  const groupAbsenFiltered = useMemo(() => {
+    const q = groupAbsenSearch.trim().toLowerCase();
+    if (!q) return groupAbsenList;
+    return groupAbsenList.filter(n => n.toLowerCase().includes(q));
+  }, [groupAbsenList, groupAbsenSearch]);
+
+  const clearModalSearch = () => {
+    setBelumAbsenSearch("");
+    setGroupAbsenSearch("");
+  };
 
   const openIzinPopup = (name) => { setIzinCustomTemp(""); setIzinPopup(name); };
   const applyIzinReason = (name, reason) => {
@@ -2051,17 +2423,8 @@ const belumAbsenFiltered = useMemo(() => {
     setAttendance(prev => ({ ...prev, [name]: "IZIN" }));
     setIzinReasons(prev => ({ ...prev, [name]: r }));
     setIzinPopup(null); setIzinCustomTemp(""); setChangeReasonConfirm(null);
+    if (showBelumAbsen || showGroupAbsen) clearModalSearch();
     toast(`✅ ${name} — Izin (${r})`);
-    if (showBelumAbsen) {
-      setBelumAbsenSearch("");
-      setTimeout(() => {
-        try {
-          if (belumSearchRef.current) {
-            belumSearchRef.current.focus({ preventScroll: true });
-          }
-        } catch {}
-      }, 80);
-    }
   };
 
   const isStudentAbsenOpen = () => {
@@ -2082,6 +2445,7 @@ const belumAbsenFiltered = useMemo(() => {
 
   const setStatus = (name, st) => {
     if (isCurrentLibur) return toast("📴 Hari ini LIBUR — keterangan dikunci (batalkan libur dulu)");
+    if (!isAdmin && siswaUi && siswaUi.canMarkStatus === false) return toast("⚠️ Mode siswa: absen dinonaktifkan admin");
     if (!isAdmin) {
       const todayStr = wibTodayStr();
       if (toInputDate(date) !== todayStr) return toast("⚠️ Siswa hanya bisa absen hari ini");
@@ -2095,10 +2459,47 @@ const belumAbsenFiltered = useMemo(() => {
   };
   const applyStatusChange = (name, st) => {
     if (st === "IZIN") return openIzinPopup(name);
+    if (st === "HADIR" && (() => {
+      const p = (programConfig.programs || []).find(x => x.id === program);
+      if (!p) return false;
+      const subs = p.subs || [];
+      if (!subs.length || String(sub) === "_none") return !!p.enableHadirTime;
+      const s = subs.find(x => String(x.id) === String(sub));
+      return !!(s && s.enableHadirTime);
+    })()) {
+      const w = getWibParts();
+      const def = String(w.hour).padStart(2,"0") + ":" + String(w.minute).padStart(2,"0");
+      setHadirTimeTemp(hadirTimes[name] || def);
+      setHadirTimePopup({ name });
+      return;
+    }
     pushHistory(); markDirty(name);
     const safe = normalizeStatus(st);
     setAttendance(prev => ({ ...prev, [name]: safe }));
     setIzinReasons(prev => ({ ...prev, [name]: "" }));
+    if (st !== "HADIR") {
+      setHadirTimes(prev => { const n = { ...prev }; delete n[name]; return n; });
+      setHadirLate(prev => { const n = { ...prev }; delete n[name]; return n; });
+    }
+    // Bersihkan kolom cari di modal setelah absen 1 orang
+    if (showBelumAbsen || showGroupAbsen) clearModalSearch();
+  };
+    const applyHadirWithTime = (name, timeStr) => {
+    const t = String(timeStr || "").trim();
+    if (t && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(t)) return toast("⚠️ Format jam HH:MM");
+    const late = t ? isHadirLate(t, currentLateAfter) : false;
+    pushHistory(); markDirty(name);
+    setAttendance(prev => ({ ...prev, [name]: "HADIR" }));
+    setIzinReasons(prev => ({ ...prev, [name]: "" }));
+    setHadirTimes(prev => t ? { ...prev, [name]: t } : (() => { const n = { ...prev }; delete n[name]; return n; })());
+    setHadirLate(prev => {
+      const n = { ...prev };
+      if (late) n[name] = true; else delete n[name];
+      return n;
+    });
+    setHadirTimePopup(null); setHadirTimeTemp("");
+    if (showBelumAbsen || showGroupAbsen) clearModalSearch();
+    toast((late ? "☑️ Hadir (telat)" : "✅ Hadir") + (t ? " jam " + t : ""));
   };
   const confirmStatusChange = () => {
     if (!statusConfirm) return;
@@ -2108,6 +2509,8 @@ const belumAbsenFiltered = useMemo(() => {
       pushHistory(); markDirty(name);
       setAttendance(prev => ({ ...prev, [name]: null }));
       setIzinReasons(prev => ({ ...prev, [name]: "" }));
+      setHadirTimes(prev => { const n = { ...prev }; delete n[name]; return n; });
+      setHadirLate(prev => { const n = { ...prev }; delete n[name]; return n; });
       return toast("✅ Status dihapus");
     }
     applyStatusChange(name, nextStatus);
@@ -2279,6 +2682,91 @@ const applyBulkIzin = () => {
   toast(`✅ ${names.length} siswa — Izin (${reason})`);
 };
 
+  const expandCopyPlaceholders = (raw) => {
+    const s = String(raw || "");
+    if (!s.trim()) return s;
+    const prog = programLabel || program || "";
+    const subL = (subLabel && subLabel !== "—") ? subLabel : (sub && sub !== "_none" ? sub : "");
+    const dateL = formatDateAbsensi(date);
+    const cHadir = counts && counts.HADIR != null ? counts.HADIR : 0;
+    const cSakit = counts && counts.SAKIT != null ? counts.SAKIT : 0;
+    const cIzin = counts && counts.IZIN != null ? counts.IZIN : 0;
+    const cAlfa = counts && counts.ALFA != null ? counts.ALFA : 0;
+    const cAnggota = list && list.length ? list.length : 0;
+    // Ganti kode terpanjang dulu biar aman; tanpa /tanggal (bentrok "Hari/Tanggal")
+    return s
+      .replace(/\/program\b/gi, prog)
+      .replace(/\/anggota\b/gi, String(cAnggota))
+      .replace(/\/batch\b/gi, batchLabel || "")
+      .replace(/\/kelas\b/gi, roomName || roomCode || "")
+      .replace(/\/hadir\b/gi, String(cHadir))
+      .replace(/\/sakit\b/gi, String(cSakit))
+      .replace(/\/izin\b/gi, String(cIzin))
+      .replace(/\/alfa\b/gi, String(cAlfa))
+      .replace(/\/date\b/gi, dateL)
+      .replace(/\/sub\b/gi, subL);
+  };
+  const defaultTotalsBlock = () => {
+    const cH = (counts && counts.HADIR) || 0;
+    const cS = (counts && counts.SAKIT) || 0;
+    const cI = (counts && counts.IZIN) || 0;
+    const cA = (counts && counts.ALFA) || 0;
+    const n = (list && list.length) || 0;
+    return (
+      "✅ = Hadir (" + cH + " Orang)\n" +
+      "ℹ️ = Izin (" + cI + " Orang)\n" +
+      "🆘 = Sakit (" + cS + " Orang)\n" +
+      "❌ = Alfa (" + cA + " Orang)\n\n" +
+      "TOTAL PESERTA : " + n + " ORANG"
+    );
+  };
+  const applyCopyTemplate = (bodyText) => {
+    let body = String(bodyText || "");
+    // 1) Buang header default di awal
+    body = body.replace(/^\*[^\n]*\n_Hari[^\n]*\n\n?/, "");
+    // 2) Buang legend jumlah + TOTAL di akhir agar tidak dobel
+    body = body.replace(/\n*✅\s*=\s*Hadir[\s\S]*?TOTAL PESERTA[\s\S]*$/i, "");
+    body = body.replace(/\n*TOTAL PESERTA[\s\S]*$/i, "");
+    body = body.replace(/\s+$/, "");
+
+    const customH = expandCopyPlaceholders((copyTemplate && copyTemplate.header) || "").trim();
+    const customT = expandCopyPlaceholders((copyTemplate && copyTemplate.totals) || "").trim();
+    const customF = expandCopyPlaceholders((copyTemplate && copyTemplate.footer) || "").trim();
+
+    // Header
+    const header = customH || ("*" + generalSettings.header.toUpperCase() + " " + String(batchLabel).split(" · ").reverse().join(" ") + "*\n_Hari : " + formatDateAbsensi(date) + "_");
+
+    // Jumlah absen: custom atau default
+    const totals = customT || defaultTotalsBlock();
+
+    let out = header + "\n\n" + body;
+    if (totals) out += "\n\n" + totals;
+    if (customF) out += "\n\n" + customF;
+    return out;
+  };
+  const resolveCopyHeader = (labelStr) => {
+    const custom = expandCopyPlaceholders((copyTemplate && copyTemplate.header) || "").trim();
+    if (custom) return custom;
+    return "*" + generalSettings.header.toUpperCase() + " " + String(labelStr).split(" · ").reverse().join(" ") + "*\n_Hari : " + formatDateAbsensi(date) + "_";
+  };
+  const resolveCopyFooter = () => {
+    const custom = expandCopyPlaceholders((copyTemplate && copyTemplate.footer) || "").trim();
+    return custom ? ("\n\n" + custom) : "";
+  };
+  const saveCopyTemplateNow = () => {
+    const tpl = {
+      header: String(copyTplDraft.header || "").trim(),
+      totals: String(copyTplDraft.totals || "").trim(),
+      footer: String(copyTplDraft.footer || "").trim()
+    };
+    skipCopyTplSave.current = false;
+    setCopyTemplate(tpl);
+    saveCopyTemplateLocal(batchKey, tpl);
+    db.ref(copyTemplatePath(batchKey)).set(tpl).catch(() => {});
+    setShowCopyTemplate(false);
+    toast("✅ Template salin disimpan (per sub)");
+  };
+
   const buildTextFor = (labelStr, listLocal, attLocal, izinLocal) => {
     const groups = { HADIR:[], SAKIT:[], IZIN:[], ALFA:[] };
     listLocal.forEach(n => { if (attLocal[n]) groups[attLocal[n]].push(n); });
@@ -2295,19 +2783,35 @@ const applyBulkIzin = () => {
       });
       t += "\n";
     });
-    t += `TOTAL PESERTA : ${listLocal.length} ORANG`;
+    // TOTAL digeser ke applyCopyTemplate
     return t;
   };
-  const buildText = () => buildTextFor(batchLabel, list, attendance, izinReasons);
+  const buildText = () => {
+    let t = buildTextFor(batchLabel, list, attendance, izinReasons);
+    // Ganti ✅ jadi ☑️ untuk yang telat di batch ini
+    Object.keys(hadirLate || {}).forEach(n => {
+      if (hadirLate[n] && attendance[n] === "HADIR") {
+        t = t.replace(new RegExp("^([0-9]+\\. )" + n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "gm"), "$1" + n + " ☑️");
+        // also line without number variations
+        t = t.split("\n").map(line => {
+          if (line.includes(n) && line.includes("✅") && hadirLate[n]) return line.replace("✅", "☑️");
+          return line;
+        }).join("\n");
+      }
+    });
+    return t;
+  };
 
-  const buildText2For = (labelStr, listLocal, attLocal, izinLocal) => {
+  const buildText2For = (labelStr, listLocal, attLocal, izinLocal, lateMap) => {
+    const late = lateMap || {};
     let t = `*${generalSettings.header.toUpperCase()} ${String(labelStr).split(" · ").reverse().join(" ")}*\n_Hari : ${formatDateAbsensi(date)}_\n\n`;
     listLocal.forEach((n, i) => {
       const st = normalizeStatus(attLocal[n]);
       let emoji = "⬜"; let extra = "";
-      if (st === "HADIR") emoji = "✅";
+      if (st === "HADIR") emoji = late[n] ? "☑️" : "✅";
       else if (st === "SAKIT") emoji = "🆘";
       else if (st === "ALFA") emoji = "❌";
+      else if (st === "LIBUR") emoji = "📴";
       else if (st === "IZIN") {
         const reason = (izinLocal[n] || "").trim();
         emoji = reason ? izinEmoji(reason) : "ℹ️";
@@ -2315,21 +2819,157 @@ const applyBulkIzin = () => {
       }
       t += `${i+1}. ${n} ${emoji}${extra}\n`;
     });
-    t += "\n";
-    const c = { HADIR:0, SAKIT:0, IZIN:0, ALFA:0 };
-    listLocal.forEach(n => { const st = normalizeStatus(attLocal[n]); if (st && c[st] !== undefined) c[st]++; });
-    t += `✅ = Hadir (${c.HADIR} Orang)\n`;
-    t += `ℹ️ = Izin (${c.IZIN} Orang)\n`;
-    t += `🆘 = Sakit (${c.SAKIT} Orang)\n`;
-    t += `❌ = Alfa (${c.ALFA} Orang)\n\n`;
-    t += `TOTAL PESERTA : ${listLocal.length} ORANG`;
+    // legend+total digeser ke applyCopyTemplate
     return t;
   };
-  const buildText2 = () => buildText2For(batchLabel, list, attendance, izinReasons);
+  const buildText2 = () => buildText2For(batchLabel, list, attendance, izinReasons, hadirLate);
+
+  // Format 1b: A-Z + emoji (urut nama)
+  const buildTextAZFor = (labelStr, listLocal, attLocal, izinLocal, lateMap) => {
+    const late = lateMap || {};
+    let t = `*${generalSettings.header.toUpperCase()} ${String(labelStr).split(" · ").reverse().join(" ")}*\n_Hari : ${formatDateAbsensi(date)}_\n\n`;
+    const sorted = [...listLocal].sort((a,b) => a.localeCompare(b, "id"));
+    sorted.forEach((n, i) => {
+      const st = normalizeStatus(attLocal[n]);
+      let emoji = "⬜"; let extra = "";
+      if (st === "HADIR") emoji = late[n] ? "☑️" : "✅";
+      else if (st === "SAKIT") emoji = "🆘";
+      else if (st === "ALFA") emoji = "❌";
+      else if (st === "LIBUR") emoji = "📴";
+      else if (st === "IZIN") {
+        const reason = (izinLocal[n] || "").trim();
+        emoji = reason ? izinEmoji(reason) : "ℹ️";
+        if (reason) extra = ` (${reason})`;
+      }
+      t += `${i+1}. ${n} ${emoji}${extra}\n`;
+    });
+    // legend+total digeser ke applyCopyTemplate
+    return t;
+  };
+  const buildTextAZ = () => {
+    let t = buildTextAZFor(batchLabel, list, attendance, izinReasons, hadirLate);
+    Object.keys(hadirLate || {}).forEach(n => {
+      if (hadirLate[n] && attendance[n] === "HADIR") {
+        t = t.split("\n").map(line => (line.includes(n) && line.includes("✅") ? line.replace("✅", "☑️") : line)).join("\n");
+      }
+    });
+    return t;
+  };
+
+  // Format 2: Ikhwan & Akhwat + emoji
+  const buildTextGenderFor = (labelStr, listLocal, attLocal, izinLocal, genderMap, lateMap) => {
+    const isL = g => { const x = String(g||"").toUpperCase(); return x==="L"||x==="M"||x==="COWOK"||x==="IKHWAN"; };
+    const isP = g => { const x = String(g||"").toUpperCase(); return x==="P"||x==="F"||x==="CEWEK"||x==="AKHWAT"; };
+    const late = lateMap || {};
+    const emojiOf = (n) => {
+      const st = normalizeStatus(attLocal[n]);
+      if (st === "HADIR") return late[n] ? "☑️" : "✅";
+      if (st === "SAKIT") return "🆘";
+      if (st === "ALFA") return "❌";
+      if (st === "LIBUR") return "📴";
+      if (st === "IZIN") {
+        const reason = (izinLocal[n] || "").trim();
+        return reason ? izinEmoji(reason) : "ℹ️";
+      }
+      return "⬜";
+    };
+    const extraOf = (n) => {
+      const st = normalizeStatus(attLocal[n]);
+      if (st === "IZIN") {
+        const reason = (izinLocal[n] || "").trim();
+        return reason ? ` (${reason})` : "";
+      }
+      return "";
+    };
+    const ikhwan = listLocal.filter(n => isL(genderMap[n])).sort((a,b)=>a.localeCompare(b,"id"));
+    const akhwat = listLocal.filter(n => isP(genderMap[n])).sort((a,b)=>a.localeCompare(b,"id"));
+    const unknown = listLocal.filter(n => !isL(genderMap[n]) && !isP(genderMap[n])).sort((a,b)=>a.localeCompare(b,"id"));
+    let t = `*${generalSettings.header.toUpperCase()} ${String(labelStr).split(" · ").reverse().join(" ")}*\n_Hari : ${formatDateAbsensi(date)}_\n\n`;
+    t += `*👨 IKHWAN (${ikhwan.length})*\n`;
+    ikhwan.forEach((n,i) => { t += `${i+1}. ${n} ${emojiOf(n)}${extraOf(n)}\n`; });
+    t += `\n*👩 AKHWAT (${akhwat.length})*\n`;
+    akhwat.forEach((n,i) => { t += `${i+1}. ${n} ${emojiOf(n)}${extraOf(n)}\n`; });
+    if (unknown.length) {
+      t += `\n*❓ BELUM DITANDAI (${unknown.length})*\n`;
+      unknown.forEach((n,i) => { t += `${i+1}. ${n} ${emojiOf(n)}${extraOf(n)}\n`; });
+    }
+    return t;
+  };
+  const buildTextGender = () => {
+    if ((customGroups || []).length > 0) {
+      const emojiOf = (n) => {
+        const st = normalizeStatus(attendance[n]);
+        if (st === "HADIR") return hadirLate[n] ? "☑️" : "✅";
+        if (st === "SAKIT") return "🆘";
+        if (st === "ALFA") return "❌";
+        if (st === "LIBUR") return "📴";
+        if (st === "IZIN") {
+          const reason = (izinReasons[n] || "").trim();
+          return reason ? izinEmoji(reason) : "ℹ️";
+        }
+        return "⬜";
+      };
+      const extraOf = (n) => {
+        const st = normalizeStatus(attendance[n]);
+        if (st === "IZIN") {
+          const reason = (izinReasons[n] || "").trim();
+          return reason ? (" (" + reason + ")") : "";
+        }
+        return "";
+      };
+      let t = "*" + generalSettings.header.toUpperCase() + " " + String(batchLabel).split(" · ").reverse().join(" ") + "*\n_Hari : " + formatDateAbsensi(date) + "_\n\n";
+      (customGroups || []).forEach(cg => {
+        const members = list.filter(n => String(studentGroups[n] || "") === String(cg.id)).sort((a,b)=>a.localeCompare(b,"id"));
+        t += "*" + (cg.emoji || "🏷") + " " + String(cg.label).toUpperCase() + " (" + members.length + ")*\n";
+        members.forEach((n,i) => { t += (i+1) + ". " + n + " " + emojiOf(n) + extraOf(n) + "\n"; });
+        t += "\n";
+      });
+      const un = list.filter(n => !studentGroups[n] || !(customGroups || []).find(cg => String(cg.id) === String(studentGroups[n]))).sort((a,b)=>a.localeCompare(b,"id"));
+      if (un.length) {
+        t += "*❓ BELUM DITANDAI (" + un.length + ")*\n";
+        un.forEach((n,i) => { t += (i+1) + ". " + n + " " + emojiOf(n) + extraOf(n) + "\n"; });
+        t += "\n";
+      }
+      // total via applyCopyTemplate
+      return t;
+    }
+    return buildTextGenderFor(batchLabel, list, attendance, izinReasons, genders, hadirLate);
+  };
 
   const handleCopy = async (format) => {
     const fmt = format || "1";
-    const text = fmt === "2" ? buildText2() : buildText();
+    let text = buildText();
+    if (fmt === "2" || fmt === "2g") text = buildTextGenderFor(batchLabel, list, attendance, izinReasons, genders, hadirLate);
+    else if (fmt === "2c") {
+      // force custom groups path
+      const prev = customGroups;
+      text = (function() {
+        if (!(customGroups || []).length) return buildTextGenderFor(batchLabel, list, attendance, izinReasons, genders, hadirLate);
+        return buildTextGender(); // uses custom if defined
+      })();
+    }
+    else if (fmt === "2o") {
+      // urutan tampilan (list sudah ordered) + emoji seperti AZ tapi tanpa sort ulang
+      let t = "*" + generalSettings.header.toUpperCase() + " " + String(batchLabel).split(" · ").reverse().join(" ") + "*\n_Hari : " + formatDateAbsensi(date) + "_\n\n";
+      list.forEach((n, i) => {
+        const st = normalizeStatus(attendance[n]);
+        let emoji = "⬜"; let extra = "";
+        if (st === "HADIR") emoji = hadirLate[n] ? "☑️" : "✅";
+        else if (st === "SAKIT") emoji = "🆘";
+        else if (st === "ALFA") emoji = "❌";
+        else if (st === "IZIN") {
+          const reason = (izinReasons[n] || "").trim();
+          emoji = reason ? izinEmoji(reason) : "ℹ️";
+          if (reason) extra = " (" + reason + ")";
+        }
+        t += (i+1) + ". " + n + " " + emoji + extra + "\n";
+      });
+      // total via applyCopyTemplate
+      text = t;
+    }
+    else if (fmt === "1b" || fmt === "az") text = buildTextAZ();
+    else if (fmt === "1") text = buildText();
+    text = applyCopyTemplate(text);
     setPreviewFormat(fmt); setPreviewText(text); setShowPreview(true);
     setTimeout(() => { if (taRef.current) { taRef.current.focus(); taRef.current.select(); } }, 120);
     const ok = await copyText(text);
@@ -2395,7 +3035,15 @@ const applyBulkIzin = () => {
       else { next.push(upper); added.push(upper); }
     });
     if (!added.length) return toast("⚠️ " + (skipped.length === 1 ? "Nama sudah ada" : "Semua nama sudah ada"));
-    next.sort((a,b) => a.localeCompare(b, "id"));
+    if (orderMode === "custom") {
+      setStudentOrder(prev => {
+        const cur = applyStudentOrder(students, prev, "custom");
+        const addedNew = added.filter(a => !cur.some(c => c.toLowerCase() === a.toLowerCase()));
+        return [...cur, ...addedNew];
+      });
+    } else {
+      next.sort((a,b) => a.localeCompare(b, "id"));
+    }
     setStudents(next); setNewName(""); setShowAddForm(false);
     if (skipped.length) toast(`✅ ${added.length} ditambah • ${skipped.length} dilewati`);
     else if (added.length === 1) toast(`✅ ${added[0]} ditambahkan`);
@@ -2466,24 +3114,59 @@ const applyBulkIzin = () => {
     setEditStudent(name);
     setEditRows([{ date: dateStr, status: attendance[name] || "", reason: izinReasons[name] || "" }]);
   };
-  const addEditRow = () => {
-    setEditRows(prev => {
-      const existing = prev.map(r => r.date).filter(Boolean).sort();
-      let nextDate = dateStr;
-      if (existing.length) {
-        const earliest = existing[0];
-        const [y, m, d] = earliest.split("-").map(Number);
-        const dt = new Date(y, m - 1, d);
-        // Mundur 1 hari, kalau masih bentrok, mundur terus
-        do {
-          dt.setDate(dt.getDate() - 1);
-          nextDate = `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,"0")}-${String(dt.getDate()).padStart(2,"0")}`;
-        } while (existing.includes(nextDate) && (dt.getTime() > Date.now() - 1000*60*60*24*365));
+  const addEditRow = async () => {
+    if (!editStudent) return;
+    const existing = editRows.map(r => r.date).filter(Boolean).sort();
+    let nextDate = dateStr;
+    if (existing.length) {
+      const earliest = existing[0];
+      const [y, m, d] = earliest.split("-").map(Number);
+      const dt = new Date(y, m - 1, d);
+      do {
+        dt.setDate(dt.getDate() - 1);
+        nextDate = `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,"0")}-${String(dt.getDate()).padStart(2,"0")}`;
+      } while (existing.includes(nextDate) && (dt.getTime() > Date.now() - 1000*60*60*24*365));
+    }
+    // Prefill dari historyMap / Firebase biar status asli kelihatan
+    let st = "";
+    let reason = "";
+    try {
+      const fromHist = historyMap[nextDate] && historyMap[nextDate][editStudent];
+      if (fromHist) st = normalizeStatus(fromHist) || "";
+      if (!st || st === "IZIN") {
+        const snap = await db.ref(attendancePath(batchKey, nextDate)).once("value");
+        const val = snap.val() || {};
+        const item = val[toFbKey(editStudent)] !== undefined ? val[toFbKey(editStudent)] : val[editStudent];
+        if (item && typeof item === "object") {
+          st = normalizeStatus(item.status) || st || "";
+          reason = item.reason || "";
+        } else if (typeof item === "string") {
+          st = normalizeStatus(item) || st || "";
+        }
       }
-      return [...prev, { date: nextDate, status: "", reason: "" }];
-    });
+    } catch {}
+    setEditRows(prev => [...prev, { date: nextDate, status: st || "", reason: reason || "" }]);
   };
   const updateEditRow = (idx, patch) => { setEditRows(prev => prev.map((r, i) => i === idx ? { ...r, ...patch } : r)); };
+  const updateEditRowDate = async (idx, newDate) => {
+    if (!editStudent || !newDate) return;
+    let st = "";
+    let reason = "";
+    try {
+      const fromHist = historyMap[newDate] && historyMap[newDate][editStudent];
+      if (fromHist) st = normalizeStatus(fromHist) || "";
+      const snap = await db.ref(attendancePath(batchKey, newDate)).once("value");
+      const val = snap.val() || {};
+      const item = val[toFbKey(editStudent)] !== undefined ? val[toFbKey(editStudent)] : val[editStudent];
+      if (item && typeof item === "object") {
+        st = normalizeStatus(item.status) || st || "";
+        reason = item.reason || "";
+      } else if (typeof item === "string") {
+        st = normalizeStatus(item) || st || "";
+      }
+    } catch {}
+    setEditRows(prev => prev.map((r, i) => i === idx ? { ...r, date: newDate, status: st || "", reason: reason || "" } : r));
+  };
   const removeEditRow = (idx) => { setEditRows(prev => prev.filter((_, i) => i !== idx)); };
   const saveEditStudent = async () => {
     if (!editStudent) return;
@@ -2616,10 +3299,10 @@ const applyBulkIzin = () => {
         dateList = [...new Set(dateList)].sort();
       }
       if (!dateList.length) { setDashboardData({ error: "Tidak ada tanggal" }); setDashboardLoading(false); return; }
-      const { names, matrix, totals } = await buildMatrixForBatch(targetBatchKey, dateList);
+      const { names, matrix, totals, lateMap } = await buildMatrixForBatch(targetBatchKey, dateList);
       const p = programOfBatch(targetBatchKey), s = subOfBatch(targetBatchKey);
       const label = getProgramLabel(programConfig, p) + " · " + getSubLabel(programConfig, p, s);
-      setDashboardData({ start: dateList[0], end: dateList[dateList.length-1], dates: dateList, matrix, totals, names, batchKey: targetBatchKey, batchLabel: label, days: dateList.length });
+      setDashboardData({ start: dateList[0], end: dateList[dateList.length-1], dates: dateList, matrix, totals, lateMap: lateMap || {}, names, batchKey: targetBatchKey, batchLabel: label, days: dateList.length });
     } catch { setDashboardData({ error: "Gagal load data" }); }
     setDashboardLoading(false);
   };
@@ -2631,34 +3314,89 @@ const applyBulkIzin = () => {
   };
   const buildMatrixForBatch = async (k, dateList) => {
     let ns = null;
-    try { ns = await db.ref(studentsPath(k)).once("value"); } catch {}
+    let libDays = {};
+    try {
+      const [stuSnap, libSnap] = await Promise.all([
+        db.ref(studentsPath(k)).once("value"),
+        db.ref(liburPath(k)).once("value")
+      ]);
+      ns = stuSnap;
+      libDays = libSnap.val() || {};
+    } catch {
+      try { ns = await db.ref(studentsPath(k)).once("value"); } catch {}
+    }
     let names = ns && ns.val();
     if (!Array.isArray(names) || !names.length) names = [];
-    names = names.map(n => String(n).trim()).filter(Boolean).sort((a,c) => a.localeCompare(c, "id"));
+    names = names.map(n => String(n).trim()).filter(Boolean);
+    // respect custom order for current batch
+    try {
+      if (k === batchKey && orderMode === "custom") {
+        names = applyStudentOrder(names, studentOrder, "custom");
+      } else {
+        const oSnap = await db.ref(orderPath(k)).once("value");
+        const ov = oSnap.val();
+        if (Array.isArray(ov) && ov.length) names = applyStudentOrder(names, ov, "custom");
+        else names = [...names].sort((a,c) => a.localeCompare(c, "id"));
+      }
+    } catch {
+      names = [...names].sort((a,c) => a.localeCompare(c, "id"));
+    }
     const matrix = {};
-    names.forEach(n => { matrix[n] = {}; });
+    const lateMap = {};
+    const reasonMap = {};
+    const timeMap = {};
+    names.forEach(n => { matrix[n] = {}; lateMap[n] = {}; reasonMap[n] = {}; timeMap[n] = {}; });
     await Promise.all(dateList.map(ds =>
       db.ref(attendancePath(k, ds)).once("value").then(snap => {
         const val = snap.val() || {};
+        const isLiburDay = !!(libDays[ds] === true || libDays[ds] === "true" || libDays[ds] === 1);
         names.forEach(n => {
+          if (isLiburDay) {
+            matrix[n][ds] = "LIBUR";
+            lateMap[n][ds] = false;
+            reasonMap[n][ds] = "";
+            timeMap[n][ds] = "";
+            return;
+          }
           let st = null;
+          let isLate = false;
+          let reason = "";
+          let time = "";
           const item = val[toFbKey(n)] !== undefined ? val[toFbKey(n)] : val[n];
-          if (item && typeof item === "object") st = normalizeStatus(item.status);
-          else if (typeof item === "string") st = normalizeStatus(item);
+          if (item && typeof item === "object") {
+            st = normalizeStatus(item.status);
+            if (item.late === true || item.late === "true" || item.late === 1) isLate = true;
+            reason = item.reason || "";
+            time = item.time || "";
+          } else if (typeof item === "string") st = normalizeStatus(item);
           if (k === batchKey && ds === dateStr && attendance[n] !== undefined) {
-  st = normalizeStatus(attendance[n]);
-}
+            st = normalizeStatus(attendance[n]);
+            if (st === "HADIR" && hadirLate[n]) isLate = true;
+            if (st === "IZIN") reason = izinReasons[n] || reason || "";
+            if (st === "HADIR" && hadirTimes[n]) time = hadirTimes[n] || time;
+          }
           matrix[n][ds] = st;
+          lateMap[n][ds] = !!(st === "HADIR" && isLate);
+          reasonMap[n][ds] = reason || "";
+          timeMap[n][ds] = time || "";
         });
-      }).catch(() => { names.forEach(n => { matrix[n][ds] = matrix[n][ds] || null; }); })
+      }).catch(() => {
+        const isLiburDay = !!(libDays[ds] === true || libDays[ds] === "true" || libDays[ds] === 1);
+        names.forEach(n => {
+          matrix[n][ds] = isLiburDay ? "LIBUR" : (matrix[n][ds] || null);
+          lateMap[n][ds] = false;
+          reasonMap[n][ds] = reasonMap[n][ds] || "";
+          timeMap[n][ds] = timeMap[n][ds] || "";
+        });
+      })
     ));
     const totals = {};
     names.forEach(n => {
-      const t = { HADIR:0, IZIN:0, SAKIT:0, ALFA:0 };
+      const t = { HADIR:0, IZIN:0, SAKIT:0, ALFA:0, LIBUR:0 };
       dateList.forEach(ds => { const st = matrix[n][ds]; if (st && t[st] !== undefined) t[st]++; });
       totals[n] = t;
     });
-    return { names, matrix, totals };
+    return { names, matrix, totals, lateMap, reasonMap, timeMap };
   };
   const getDashboardDateList = () => {
     const year = dashYear, month = dashMonth;
@@ -2678,7 +3416,7 @@ const applyBulkIzin = () => {
   const MONTH_NAMES_ID = ["Januari","Februari","Maret","April","Mei","Juni","Juli","Agustus","September","Oktober","November","Desember"];
 
 const buildRekapText = async (batchKeyForRekap, dateList) => {
-  const { names, matrix } = await buildMatrixForBatch(batchKeyForRekap, dateList);
+  const { names, matrix, lateMap } = await buildMatrixForBatch(batchKeyForRekap, dateList);
   if (!names.length) return null;
 
   const p = programOfBatch(batchKeyForRekap);
@@ -2698,15 +3436,16 @@ const buildRekapText = async (batchKeyForRekap, dateList) => {
   names.forEach((name, i) => {
     const emojis = dateList.map(ds => {
       const st = matrix[name] && matrix[name][ds];
-      if (st === "HADIR") return "✅";
+      if (st === "HADIR") return (lateMap && lateMap[name] && lateMap[name][ds]) ? "☑️" : "✅";
       if (st === "SAKIT") return "🆘";
       if (st === "IZIN") return "ℹ️";
       if (st === "ALFA") return "❌";
+      if (st === "LIBUR") return "📴";
       return "⬜";
     }).join("");
     t += `${i + 1}. ${name} ${emojis}\n`;
   });
-  t += `\n✅ Hadir · 🆘 Sakit · ℹ️ Izin · ❌ Alfa · ⬜ Belum Ke Absen`;
+  t += `\n✅ Hadir · 🆘 Sakit · ℹ️ Izin · ❌ Alfa · 📴 Libur · ⬜ Belum Ke Absen`;
   return t;
 };
 
@@ -2782,120 +3521,322 @@ if (selectedKeys.length === 1) {
   setSalinRekapBusy(false);
 };
   /* ===== Ekspor Gabungan Rapi (1 sheet + warna + border) ===== */
+  const isHadirTimeEnabledForBatch = (k) => {
+    const pId = programOfBatch(k), sId = subOfBatch(k);
+    const p = (programConfig.programs || []).find(x => x.id === pId);
+    if (!p) return false;
+    if (String(sId) === "_none") return !!(p.enableHadirTime);
+    const s = (p.subs || []).find(x => String(x.id) === String(sId));
+    if (s && (s.enableHadirTime === true || s.enableHadirTime === "true" || s.enableHadirTime === 1)) return true;
+    if (s && (s.enableHadirTime === false || s.enableHadirTime === "false" || s.enableHadirTime === 0)) return false;
+    return !!(p.enableHadirTime);
+  };
+
+  const formatDetailCell = (st, late, reason, time, hadirTimeOn) => {
+    if (!st) return "-";
+    if (st === "LIBUR") return "L";
+    if (st === "HADIR") {
+      if (!hadirTimeOn) return "H";
+      let t = late ? "Ht" : "H";
+      if (time) t += " " + time;
+      return t;
+    }
+    if (st === "IZIN") {
+      const r = String(reason || "").trim();
+      return r ? ("I:" + r) : "I";
+    }
+    if (st === "SAKIT") return "S";
+    if (st === "ALFA") return "A";
+    return st;
+  };
+
+  const buildExcelWorkbook = async (keys) => {
+    const dateList = getDashboardDateList();
+    if (!dateList.length) throw new Error("Pilih periode");
+    const useKeys = (keys || []).filter(Boolean);
+    if (!useKeys.length) throw new Error("Pilih minimal 1 sub/program");
+
+    const allRows = [];
+    const detailBlocks = [];
+    let anyHadirTime = false;
+
+    for (const k of useKeys) {
+      const { names, matrix, totals, lateMap, reasonMap, timeMap } = await buildMatrixForBatch(k, dateList);
+      if (!names.length) continue;
+      const p = programOfBatch(k), s = subOfBatch(k);
+      const sheetLabel = getProgramLabel(programConfig, p) + " · " + getSubLabel(programConfig, p, s);
+      const hadirTimeOn = isHadirTimeEnabledForBatch(k);
+      if (hadirTimeOn) anyHadirTime = true;
+      names.forEach(n => {
+        const t = totals[n] || { HADIR:0, IZIN:0, SAKIT:0, ALFA:0 };
+        const days = dateList.map(ds => {
+          const st = (matrix[n] && matrix[n][ds]) || null;
+          const late = !!(lateMap && lateMap[n] && lateMap[n][ds]);
+          return { val: statusShort(st), late: hadirTimeOn && late && st === "HADIR" };
+        });
+        allRows.push({ program: sheetLabel, nama: n, days, h: t.HADIR||0, i: t.IZIN||0, s: t.SAKIT||0, a: t.ALFA||0 });
+      });
+      detailBlocks.push({ key: k, label: sheetLabel, names, matrix, lateMap, reasonMap, timeMap, hadirTimeOn });
+    }
+    if (!allRows.length) throw new Error("Tidak ada data");
+
+    const dayCount = dateList.length;
+    const startD = dateList[0], endD = dateList[dateList.length-1];
+    const monthLabel = new Intl.DateTimeFormat("id-ID", { month: "long" }).format(new Date(startD + "T00:00:00"));
+    const year = startD.slice(0, 4);
+    const multi = useKeys.length > 1;
+
+    const workbook = new ExcelJS.Workbook();
+    const headerFill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1F4E79" } };
+    const headerFont = { name: "Arial", bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
+    const normalFont = { name: "Arial", size: 9 };
+    const titleFont = { name: "Arial", bold: true, size: 14, color: { argb: "FF1F4E79" } };
+    const subtitleFont = { name: "Arial", bold: true, size: 11 };
+    const thinBorder = { top:{style:"thin"}, left:{style:"thin"}, bottom:{style:"thin"}, right:{style:"thin"} };
+    const fillH = { type: "pattern", pattern: "solid", fgColor: { argb: "FFC6EFCE" } };
+    const fillHLate = { type: "pattern", pattern: "solid", fgColor: { argb: "FFD1D5DB" } };
+    const fillI = { type: "pattern", pattern: "solid", fgColor: { argb: "FFBDD7EE" } };
+    const fillS = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE2D5F1" } };
+    const fillA = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFC7CE" } };
+    const fillL = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF1F5F9" } };
+
+    // ===== SHEET 1 =====
+    const ws = workbook.addWorksheet(multi ? "Rekap Absensi" : "Rekap Ringkas");
+    const totalCols = (multi ? 3 : 2) + dayCount + 4;
+    const colNama = multi ? 3 : 2;
+    const colDay0 = colNama + 1;
+
+    ws.mergeCells(1, 1, 1, totalCols);
+    const titleCell = ws.getCell(1, 1);
+    titleCell.value = multi
+      ? ("REKAP ABSENSI (" + useKeys.length + " SUB) - " + String(monthLabel).toUpperCase() + " " + year)
+      : ("REKAP ABSENSI - " + (detailBlocks[0] && detailBlocks[0].label || "") + " - " + String(monthLabel).toUpperCase() + " " + year);
+    titleCell.font = titleFont;
+    titleCell.alignment = { horizontal: "center", vertical: "middle" };
+
+    ws.mergeCells(2, 1, 2, totalCols);
+    const subCell = ws.getCell(2, 1);
+    subCell.value = "Periode: " + startD + " s.d. " + endD;
+    subCell.font = subtitleFont;
+    subCell.alignment = { horizontal: "center", vertical: "middle" };
+
+    const headers = multi ? ["No", "Program", "Nama"] : ["No", "Nama"];
+    dateList.forEach(ds => headers.push(ds.slice(8)));
+    headers.push("H", "I", "S", "A");
+    const headerRow = ws.getRow(4);
+    headers.forEach((h, i) => {
+      const cell = headerRow.getCell(i + 1);
+      cell.value = h; cell.font = headerFont; cell.fill = headerFill;
+      cell.alignment = { horizontal: "center", vertical: "middle" }; cell.border = thinBorder;
+    });
+    headerRow.height = 22;
+
+    allRows.forEach((r, idx) => {
+      const row = ws.getRow(idx + 5);
+      let c = 1;
+      const c1 = row.getCell(c++); c1.value = idx+1; c1.font = normalFont; c1.alignment = {horizontal:"center",vertical:"middle"}; c1.border = thinBorder;
+      if (multi) {
+        const c2 = row.getCell(c++); c2.value = r.program; c2.font = normalFont; c2.alignment = {horizontal:"center",vertical:"middle"}; c2.border = thinBorder;
+      }
+      const c3 = row.getCell(c++); c3.value = r.nama; c3.font = normalFont; c3.alignment = {horizontal:"left",vertical:"middle"}; c3.border = thinBorder;
+      r.days.forEach((day, dIdx) => {
+        const val = typeof day === "object" && day ? day.val : day;
+        const isLate = typeof day === "object" && day && day.late;
+        const cell = row.getCell(c + dIdx);
+        cell.value = val; cell.font = normalFont; cell.alignment = {horizontal:"center",vertical:"middle"}; cell.border = thinBorder;
+        if (val === "H") cell.fill = isLate ? fillHLate : fillH;
+        else if (val === "I") cell.fill = fillI;
+        else if (val === "S") cell.fill = fillS;
+        else if (val === "A") cell.fill = fillA;
+        else if (val === "L") cell.fill = fillL;
+      });
+      [r.h, r.i, r.s, r.a].forEach((val, tIdx) => {
+        const cell = row.getCell(c + dayCount + tIdx);
+        cell.value = val; cell.font = normalFont; cell.alignment = {horizontal:"center",vertical:"middle"}; cell.border = thinBorder;
+        if (val > 0) cell.fill = [fillH, fillI, fillS, fillA][tIdx];
+      });
+    });
+
+    ws.getColumn(1).width = 5;
+    if (multi) ws.getColumn(2).width = 22;
+    ws.getColumn(colNama).width = 28;
+    for (let i = colDay0; i < colDay0 + dayCount; i++) ws.getColumn(i).width = 3.5;
+    for (let i = colDay0 + dayCount; i < colDay0 + dayCount + 4; i++) ws.getColumn(i).width = 4.5;
+
+    const legendStart = 4 + allRows.length + 2;
+    ws.getCell(legendStart, 1).value = "Keterangan:";
+    ws.getCell(legendStart, 1).font = { name: "Arial", bold: true, size: 10 };
+    const legends = [
+      ["H", "= Hadir", fillH],
+      ["I", "= Izin", fillI],
+      ["S", "= Sakit", fillS],
+      ["A", "= Alfa", fillA],
+      ["L", "= Libur", fillL],
+      ["-", "= Belum ada data", null]
+    ];
+    if (anyHadirTime) legends.splice(1, 0, ["Ht", "= Hadir Telat (abu)", fillHLate]);
+    legends.forEach((leg, i) => {
+      const cell = ws.getCell(legendStart + 1 + i, 1);
+      cell.value = leg[0]; if (leg[2]) cell.fill = leg[2];
+      cell.border = thinBorder; cell.alignment = { horizontal: "center" };
+      cell.font = { name: "Arial", bold: true, size: 9 };
+      ws.getCell(legendStart + 1 + i, 2).value = leg[1];
+      ws.getCell(legendStart + 1 + i, 2).font = normalFont;
+    });
+
+    // ===== SHEET 2 Detail (tanpa rincian izin terpisah) =====
+    const ws2 = workbook.addWorksheet("Detail Keterangan");
+    const totalCols2 = 2 + dayCount;
+    ws2.mergeCells(1, 1, 1, Math.max(totalCols2, 6));
+    const t2 = ws2.getCell(1, 1);
+    t2.value = "DETAIL KETERANGAN — " + String(monthLabel).toUpperCase() + " " + year;
+    t2.font = titleFont;
+    t2.alignment = { horizontal: "center", vertical: "middle" };
+    ws2.mergeCells(2, 1, 2, Math.max(totalCols2, 6));
+    const s2 = ws2.getCell(2, 1);
+    s2.value = anyHadirTime
+      ? "H=Hadir · Ht=Hadir Telat + jam · I:alasan = Izin · S=Sakit · A=Alfa · L=Libur · - = kosong"
+      : "H=Hadir · I:alasan = Izin · S=Sakit · A=Alfa · L=Libur · - = kosong";
+    s2.font = { name: "Arial", size: 9, italic: true, color: { argb: "FF64748B" } };
+
+    let rowPtr = 4;
+    detailBlocks.forEach((block) => {
+      if (multi) {
+        ws2.mergeCells(rowPtr, 1, rowPtr, totalCols2);
+        const lab = ws2.getCell(rowPtr, 1);
+        lab.value = block.label + (block.hadirTimeOn ? "  ·  jam hadir aktif" : "");
+        lab.font = { name: "Arial", bold: true, size: 11, color: { argb: "FF1F4E79" } };
+        lab.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE0E7FF" } };
+        rowPtr++;
+      }
+      const hdr = ws2.getRow(rowPtr);
+      const localHeaders = ["No", "Nama"];
+      dateList.forEach(ds => localHeaders.push(ds.slice(5)));
+      localHeaders.forEach((h, i) => {
+        const cell = hdr.getCell(i + 1);
+        cell.value = h; cell.font = headerFont; cell.fill = headerFill;
+        cell.alignment = { horizontal: "center", vertical: "middle" }; cell.border = thinBorder;
+      });
+      hdr.height = 20;
+      rowPtr++;
+
+      block.names.forEach((n, idx) => {
+        const row = ws2.getRow(rowPtr);
+        const c1 = row.getCell(1); c1.value = idx + 1; c1.font = normalFont; c1.alignment = { horizontal: "center" }; c1.border = thinBorder;
+        const c2 = row.getCell(2); c2.value = n; c2.font = normalFont; c2.border = thinBorder;
+        dateList.forEach((ds, dIdx) => {
+          const st = block.matrix[n] && block.matrix[n][ds];
+          const late = !!(block.lateMap && block.lateMap[n] && block.lateMap[n][ds]);
+          const reason = (block.reasonMap && block.reasonMap[n] && block.reasonMap[n][ds]) || "";
+          const time = (block.timeMap && block.timeMap[n] && block.timeMap[n][ds]) || "";
+          const cell = row.getCell(3 + dIdx);
+          const txt = formatDetailCell(st, late, reason, time, block.hadirTimeOn);
+          cell.value = txt;
+          cell.font = normalFont;
+          cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+          cell.border = thinBorder;
+          if (st === "HADIR") cell.fill = (block.hadirTimeOn && late) ? fillHLate : fillH;
+          else if (st === "IZIN") cell.fill = fillI;
+          else if (st === "SAKIT") cell.fill = fillS;
+          else if (st === "ALFA") cell.fill = fillA;
+          else if (st === "LIBUR") cell.fill = fillL;
+        });
+        rowPtr++;
+      });
+      rowPtr += 2;
+    });
+
+    ws2.getColumn(1).width = 5;
+    ws2.getColumn(2).width = 28;
+    for (let i = 3; i < 3 + dayCount; i++) ws2.getColumn(i).width = 12;
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a"); a.href = url;
+    let safeLabel;
+    if (useKeys.length === 1) {
+      safeLabel = String((detailBlocks[0] && detailBlocks[0].label) || "Sub").replace(/[\\/:*?"<>|]/g, "_").slice(0, 40);
+    } else {
+      safeLabel = useKeys.length + "Sub";
+    }
+    a.download = "Rekap_Absensi_" + monthLabel + "_" + year + "_" + safeLabel + ".xlsx";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const openExportPicker = () => {
+    if (!isAdmin) return toast("⚠️ Hanya admin");
+    // default: centang sub dashboard yang aktif
+    const init = {};
+    const cur = dashBatchKey || batchKey;
+    if (cur) init[cur] = true;
+    setExportSelectedKeys(init);
+    setShowExportPicker(true);
+  };
+
+  const toggleExportKey = (k) => {
+    setExportSelectedKeys(prev => {
+      const n = { ...prev };
+      if (n[k]) delete n[k]; else n[k] = true;
+      return n;
+    });
+  };
+
+  const selectAllExportKeys = (on) => {
+    if (!on) { setExportSelectedKeys({}); return; }
+    const all = {};
+    (allBatchEntries || []).forEach(e => { all[e.key] = true; });
+    setExportSelectedKeys(all);
+  };
+
+  const runExportSelected = async () => {
+    if (typeof ExcelJS === "undefined") return toast("⚠️ ExcelJS belum termuat, coba refresh");
+    const keys = Object.keys(exportSelectedKeys).filter(k => exportSelectedKeys[k]);
+    if (!keys.length) return toast("⚠️ Pilih minimal 1 sub");
+    setShowExportPicker(false);
+    setDashboardLoading(true); toast("⏳ Menyusun Excel (" + keys.length + " sub)…");
+    try {
+      await buildExcelWorkbook(keys);
+      toast("✅ Excel diunduh (" + keys.length + " sub, 2 sheet)");
+    } catch (err) {
+      console.error(err);
+      toast("⚠️ " + (err && err.message ? err.message : "Gagal ekspor"));
+    }
+    setDashboardLoading(false);
+  };
+
   const exportAllProgramsXlsxRapi = async () => {
     if (!isAdmin) return toast("⚠️ Hanya admin");
     if (!allBatchKeys.length) return toast("⚠️ Belum ada batch");
     if (typeof ExcelJS === "undefined") return toast("⚠️ ExcelJS belum termuat, coba refresh");
-    const dateList = getDashboardDateList();
-    if (!dateList.length) return toast("⚠️ Pilih periode");
-    setDashboardLoading(true); toast("⏳ Menyusun rekap gabungan rapi…");
+    setDashboardLoading(true); toast("⏳ Menyusun rekap semua sub…");
     try {
-      const allRows = [];
-      for (const k of allBatchKeys) {
-        const { names, matrix, totals } = await buildMatrixForBatch(k, dateList);
-        if (!names.length) continue;
-        const p = programOfBatch(k), s = subOfBatch(k);
-const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(programConfig, p, s);
-        names.forEach(n => {
-          const t = totals[n] || { HADIR:0, IZIN:0, SAKIT:0, ALFA:0 };
-          const days = dateList.map(ds => {
-            const st = (matrix[n] && matrix[n][ds]) || null;
-            return statusShort(st);
-          });
-          allRows.push({ program: sheetLabel, nama: n, days, h: t.HADIR||0, i: t.IZIN||0, s: t.SAKIT||0, a: t.ALFA||0 });
-        });
-      }
-      if (!allRows.length) { setDashboardLoading(false); return toast("⚠️ Tidak ada data"); }
-
-      const dayCount = dateList.length;
-      const start = dateList[0], end = dateList[dateList.length-1];
-      const monthLabel = new Intl.DateTimeFormat("id-ID", { month: "long" }).format(new Date(start + "T00:00:00"));
-      const year = start.slice(0, 4);
-
-      const workbook = new ExcelJS.Workbook();
-      const ws = workbook.addWorksheet("Rekap Absensi Gabungan");
-      const headerFill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1F4E79" } };
-      const headerFont = { name: "Arial", bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
-      const normalFont = { name: "Arial", size: 9 };
-      const titleFont = { name: "Arial", bold: true, size: 14, color: { argb: "FF1F4E79" } };
-      const subtitleFont = { name: "Arial", bold: true, size: 11 };
-      const thinBorder = { top:{style:"thin"}, left:{style:"thin"}, bottom:{style:"thin"}, right:{style:"thin"} };
-      const fillH = { type: "pattern", pattern: "solid", fgColor: { argb: "FFC6EFCE" } };
-      const fillI = { type: "pattern", pattern: "solid", fgColor: { argb: "FFBDD7EE" } };
-      const fillS = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE2D5F1" } };
-      const fillA = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFC7CE" } };
-      const totalCols = 3 + dayCount + 4;
-
-      ws.mergeCells(1, 1, 1, totalCols);
-      const titleCell = ws.getCell(1, 1);
-      titleCell.value = `REKAP ABSENSI SEMUA PROGRAM - ${String(monthLabel).toUpperCase()} ${year}`;
-      titleCell.font = titleFont;
-      titleCell.alignment = { horizontal: "center", vertical: "middle" };
-
-      ws.mergeCells(2, 1, 2, totalCols);
-      const subCell = ws.getCell(2, 1);
-      subCell.value = `Periode: ${start} s.d. ${end} | Digabung dari semua batch/program`;
-      subCell.font = subtitleFont;
-      subCell.alignment = { horizontal: "center", vertical: "middle" };
-
-      const headers = ["No", "Program", "Nama"];
-      dateList.forEach(ds => headers.push(ds.slice(8)));
-      headers.push("H", "I", "S", "A");
-      const headerRow = ws.getRow(4);
-      headers.forEach((h, i) => {
-        const cell = headerRow.getCell(i + 1);
-        cell.value = h; cell.font = headerFont; cell.fill = headerFill;
-        cell.alignment = { horizontal: "center", vertical: "middle" }; cell.border = thinBorder;
-      });
-      headerRow.height = 22;
-
-      allRows.forEach((r, idx) => {
-        const row = ws.getRow(idx + 5);
-        const c1 = row.getCell(1); c1.value = idx+1; c1.font = normalFont; c1.alignment = {horizontal:"center",vertical:"middle"}; c1.border = thinBorder;
-        const c2 = row.getCell(2); c2.value = r.program; c2.font = normalFont; c2.alignment = {horizontal:"center",vertical:"middle"}; c2.border = thinBorder;
-        const c3 = row.getCell(3); c3.value = r.nama; c3.font = normalFont; c3.alignment = {horizontal:"left",vertical:"middle"}; c3.border = thinBorder;
-        r.days.forEach((val, dIdx) => {
-          const cell = row.getCell(4 + dIdx);
-          cell.value = val; cell.font = normalFont; cell.alignment = {horizontal:"center",vertical:"middle"}; cell.border = thinBorder;
-          if (val === "H") cell.fill = fillH;
-          else if (val === "I") cell.fill = fillI;
-          else if (val === "S") cell.fill = fillS;
-          else if (val === "A") cell.fill = fillA;
-        });
-        [r.h, r.i, r.s, r.a].forEach((val, tIdx) => {
-          const cell = row.getCell(4 + dayCount + tIdx);
-          cell.value = val; cell.font = normalFont; cell.alignment = {horizontal:"center",vertical:"middle"}; cell.border = thinBorder;
-          if (val > 0) cell.fill = [fillH, fillI, fillS, fillA][tIdx];
-        });
-      });
-
-      ws.getColumn(1).width = 5; ws.getColumn(2).width = 22; ws.getColumn(3).width = 28;
-      for (let i = 4; i < 4 + dayCount; i++) ws.getColumn(i).width = 3.5;
-      for (let i = 4 + dayCount; i < 4 + dayCount + 4; i++) ws.getColumn(i).width = 4.5;
-
-      const legendStart = 4 + allRows.length + 2;
-      ws.getCell(legendStart, 1).value = "Keterangan:";
-      ws.getCell(legendStart, 1).font = { name: "Arial", bold: true, size: 10 };
-      [["H","= Hadir (Hijau)",fillH],["I","= Izin (Biru)",fillI],["S","= Sakit (Ungu)",fillS],["A","= Alpha (Merah)",fillA],["-","= Tidak ada data / Libur",null]].forEach((leg, i) => {
-        const cell = ws.getCell(legendStart + 1 + i, 1);
-        cell.value = leg[0]; if (leg[2]) cell.fill = leg[2];
-        cell.border = thinBorder; cell.alignment = { horizontal: "center" };
-        cell.font = { name: "Arial", bold: true, size: 9 };
-        ws.getCell(legendStart + 1 + i, 2).value = leg[1];
-        ws.getCell(legendStart + 1 + i, 2).font = normalFont;
-      });
-
-      const buffer = await workbook.xlsx.writeBuffer();
-      const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a"); a.href = url;
-      a.download = `Rekap_Absensi_${monthLabel}_${year}_Gabungan.xlsx`;
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      toast("✅ Excel gabungan rapi diunduh");
-    } catch (err) { console.error(err); toast("⚠️ Gagal ekspor gabungan"); }
+      await buildExcelWorkbook(allBatchKeys);
+      toast("✅ Excel gabungan (2 sheet) diunduh");
+    } catch (err) {
+      console.error(err);
+      toast("⚠️ " + (err && err.message ? err.message : "Gagal ekspor gabungan"));
+    }
     setDashboardLoading(false);
   };
+
+  const exportCurrentBatchXlsx = async () => {
+    if (!isAdmin) return toast("⚠️ Hanya admin");
+    if (typeof ExcelJS === "undefined") return toast("⚠️ ExcelJS belum termuat, coba refresh");
+    const k = dashBatchKey || batchKey;
+    if (!k) return toast("⚠️ Pilih program/sub dulu");
+    setDashboardLoading(true); toast("⏳ Menyusun rekap sub terpilih…");
+    try {
+      await buildExcelWorkbook([k]);
+      toast("✅ Excel sub terpilih (2 sheet) diunduh");
+    } catch (err) {
+      console.error(err);
+      toast("⚠️ " + (err && err.message ? err.message : "Gagal ekspor"));
+    }
+    setDashboardLoading(false);
+  };
+
 
 
   const quickAddSub = async () => {
@@ -2904,7 +3845,7 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
     if (!p) return;
     const subs = [...(p.subs || [])];
     const id = nextSubId(subs);
-    subs.push({ id, label: "Sub " + id, emoji: "", days: [...ALL_DAYS], trackGender: false, enableEvent: false, amaliyah: {} });
+    subs.push({ id, label: "Sub " + id, emoji: "", days: [...ALL_DAYS], trackGender: false, enableHadirTime: false, enableEvent: false, amaliyah: {} });
     const newConfig = { programs: programConfig.programs.map(x => x.id === program ? { ...x, subs } : x) };
     try {
       await db.ref(metaPath("program_config")).set(newConfig);
@@ -2971,7 +3912,7 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
       const existSnap = await db.ref(roomInfoPath(newCode)).once("value");
       if (existSnap.val()) {
         setRoomManageBusy(false);
-        return toast("⚠️ Kode \"" + newCode + "\" sudah dipakai kelas lain");
+        return toast('⚠️ Kode "' + newCode + '" sudah dipakai kelas lain');
       }
       const oldSnap = await db.ref(`${FB_ROOT}/rooms/${roomCode}`).once("value");
       const oldData = oldSnap.val();
@@ -2979,16 +3920,15 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
         setRoomManageBusy(false);
         return toast("⚠️ Data kelas tidak ditemukan");
       }
-      // Copy entire room data
       await db.ref(`${FB_ROOT}/rooms/${newCode}`).set(oldData);
-      // Update info with new code reference if needed
-      await db.ref(roomInfoPath(newCode)).update({ name: (oldData.info && oldData.info.name) || roomName || newCode, updatedAt: Date.now(), previousCode: roomCode });
-      // Remove old
+      await db.ref(roomInfoPath(newCode)).update({
+        name: (oldData.info && oldData.info.name) || roomName || newCode,
+        updatedAt: Date.now(),
+        previousCode: roomCode
+      });
       await db.ref(`${FB_ROOT}/rooms/${roomCode}`).remove();
-      // Local storage migrate
       try {
-        const keys = ["absensi_v2_config_", "absensi_v2_general_", "absensi_v2_izin_"];
-        keys.forEach(prefix => {
+        ["absensi_v2_config_", "absensi_v2_general_", "absensi_v2_izin_"].forEach(prefix => {
           const raw = localStorage.getItem(prefix + roomCode);
           if (raw) {
             localStorage.setItem(prefix + newCode, raw);
@@ -2996,8 +3936,7 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
           }
         });
         const hist = JSON.parse(localStorage.getItem("absensi_rooms_history") || "[]");
-        const nextHist = hist.map(r => r.code === roomCode ? { ...r, code: newCode } : r);
-        localStorage.setItem("absensi_rooms_history", JSON.stringify(nextHist));
+        localStorage.setItem("absensi_rooms_history", JSON.stringify(hist.map(r => r.code === roomCode ? { ...r, code: newCode } : r)));
       } catch {}
       const oldCode = roomCode;
       setRoomCode(newCode);
@@ -3005,11 +3944,6 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
       setRoomCodeDraft(newCode);
       setShowRoomManage(false);
       toast("✅ Kode kelas diubah: " + oldCode + " → " + newCode);
-      // Soft reload state by re-setting
-      setTimeout(() => {
-        try { localStorage.setItem("absensi_prefer_admin", "1"); } catch {}
-        // keep session without full reload if possible
-      }, 200);
     } catch (e) {
       console.error(e);
       toast("⚠️ Gagal ubah kode kelas");
@@ -3033,7 +3967,6 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
         });
         toast("✅ Libur dibatalkan — status bisa diisi lagi");
       } else {
-        // Aktifkan libur: bersihkan SEMUA status siswa di tanggal ini (abu-abu)
         await db.ref(liburPath(batchKey) + "/" + key).set(true);
         setLiburMap(prev => ({ ...prev, [key]: true }));
         const names = studentsRef.current || [];
@@ -3044,8 +3977,7 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
           if (key === dateStr) {
             skipNextSave.current = true;
             pushHistory();
-            const emptyAtt = {};
-            const emptyRe = {};
+            const emptyAtt = {}, emptyRe = {};
             names.forEach(nm => { emptyAtt[nm] = null; emptyRe[nm] = ""; });
             setAttendance(emptyAtt);
             setIzinReasons(emptyRe);
@@ -3059,6 +3991,7 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
     setRoomManageBusy(false);
     setShowLiburConfirm(false);
   };
+
   const performRoomDelete = async (code, mode) => {
     const c = String(code || "").trim().toUpperCase();
     if (!c) throw new Error("kode kosong");
@@ -3555,12 +4488,6 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
         ]),
 
         h("div", { style:{ padding:"16px 20px 8px" } }, [
-          h("div", { style:{ display:"flex", justifyContent:"flex-end", marginBottom:10 } },
-            h("button", {
-              onClick: openSearch,
-              style: { height: 40, padding: "0 18px", borderRadius: 999, border: "1px solid rgba(0,0,0,.15)", background: "#fff", fontWeight: 800, fontSize: 13, cursor: "pointer", color: "#0f172a", boxShadow: "0 2px 8px rgba(0,0,0,.05)", display: "flex", alignItems: "center", gap: 6 }
-            }, "🔍 Cari Nama")
-          ),
           h("div", { style:{ display:"flex", gap:6, padding:6, borderRadius:16, background:"#f4f4f5", overflowX:"auto" } },
             (programConfig.programs || []).map(p => {
               const active = program === p.id;
@@ -3578,24 +4505,24 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
               const active = String(sub) === String(s.id);
               const custom = !!(subSchedules[makeBatchKey(program, s.id)]);
               const days = Array.isArray(s.days) && s.days.length ? s.days : ALL_DAYS;
-              const daysLabel = days.length === 7 ? "Setiap hari" : days.map(v => {
-                const found = HARI_OPTIONS.find(x => x.value === v);
-                return found ? found.label.slice(0,3) : "";
-              }).join("·");
+              const daysLabel = compactDaysLabel(days);
               return h("button", {
                 key: s.id, onClick: () => switchSub(s.id),
                 title: (custom ? ("Jadwal khusus: " + fmtSchedule(scheduleToMin(subSchedules[makeBatchKey(program, s.id)].open, autoOpenMin)) + "–" + fmtSchedule(scheduleToMin(subSchedules[makeBatchKey(program, s.id)].close, autoResetMin)) + " WIB · ") : "Pakai jadwal default · ") + "Hari: " + daysLabel,
-                style: { flex: "1 1 0", minWidth: 80, height:44, borderRadius:12, fontWeight:700, fontSize:11, border:"none", cursor:"pointer", transition:"all .3s", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 1,
+                style: { flex: "1 1 0", minWidth: 80, height:40, borderRadius:12, fontWeight:700, fontSize:12, border:"none", cursor:"pointer", transition:"all .3s", display: "flex", alignItems: "center", justifyContent: "center",
                   background: active ? theme.accent : "rgba(255,255,255,.7)", color: active ? "#fff" : "rgba(0,0,0,.5)",
-                  boxShadow: active ? "0 4px 14px rgba(0,0,0,.12)" : "none", padding: "0 8px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }
-              }, [
-                h("span", { style: { maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" } }, (s.emoji ? s.emoji + " " : "") + s.label + (custom ? " ⏱" : "")),
-                h("span", { style: { fontSize: 8, fontWeight: 800, letterSpacing: "0.06em", opacity: 0.85 } }, daysLabel)
-              ]);
+                  boxShadow: active ? "0 4px 14px rgba(0,0,0,.12)" : "none", padding: "0 10px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }
+              }, (s.emoji ? s.emoji + " " : "") + s.label + (custom ? " ⏱" : ""));
             })
           ) : h("div", {
-            style: { marginTop: 10, padding: "10px 14px", borderRadius: 12, background: "#fef3c7", border: "1px dashed #fcd34d", fontSize: 12, fontWeight: 700, color: "#92400e", textAlign: "center" }
-          }, "⚠️ Belum ada sub untuk program ini. " + (isAdmin ? "Tambahkan sub dulu." : "Hubungi guru/admin."))
+            style: { marginTop: 10, padding: "12px 14px", borderRadius: 12, background: "#f0fdf4", border: "1px solid #bbf7d0", fontSize: 12, fontWeight: 700, color: "#166534", textAlign: "center" }
+          }, [
+            h("div", null, "✅ Program ini tanpa sub — absensi & anggota langsung aktif."),
+            isAdmin && h("button", {
+              onClick: quickAddSub,
+              style: { marginTop: 8, height: 34, padding: "0 14px", borderRadius: 10, border: "1px dashed #86efac", background: "#fff", color: "#15803d", fontWeight: 800, fontSize: 12, cursor: "pointer" }
+            }, "+ Tambah Sub (opsional)")
+          ])
         ]),
 
         currentAmaliyah && h("div", { style:{ padding:"8px 20px 16px" } }, [
@@ -3621,30 +4548,24 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
         ])
       ]),
 
-      !hasSubs && h("div", { style: { marginTop: 24, borderRadius: 24, background: "#fff", border: "2px dashed #cbd5e1", padding: 40, textAlign: "center" } }, [
-        h("div", { style: { fontSize: 56, marginBottom: 12 } }, "📭"),
-        h("div", { style: { fontSize: 18, fontWeight: 800, color: "#0f172a", marginBottom: 8 } }, "Belum ada sub di program ini"),
-        h("div", { style: { fontSize: 13, color: "#64748b", fontWeight: 600, marginBottom: 20, maxWidth: 400, margin: "0 auto 20px" } },
-          isAdmin ? "Tambahkan sub untuk memulai absensi." : "Hubungi guru/admin untuk menambahkan sub di program ini."),
-        isAdmin && h("button", { onClick: quickAddSub, style: { height: 48, padding: "0 24px", borderRadius: 14, border: "none", background: theme.accent, color: "#fff", fontWeight: 800, fontSize: 14, cursor: "pointer", boxShadow: "0 8px 20px rgba(0,0,0,.15)" } }, "+ Tambah Sub Pertama")
-      ]),
-
       validSub && h("div", null, [
         !isAdmin && (() => {
           const libur = !isDateActiveForCurrentSub();
           const closed = currentSchedule.enabled && !isStudentAbsenOpen();
           const isRed = libur || closed;
+          const daysInfo = compactDaysLabel(currentSubDays);
+          const dayPart = daysInfo && daysInfo !== "Setiap hari" ? (" · Hari: " + daysInfo) : (daysInfo === "Setiap hari" ? " · Setiap hari" : "");
           let msg = "";
-          if (libur) msg = "📴 Hari ini sub ini tidak aktif (libur).";
-          else if (closed) msg = "⛔ Absen ditutup. Buka " + schedText + ".";
+          if (libur) msg = "📴 Hari ini sub ini tidak aktif (libur)." + dayPart;
+          else if (closed) msg = "⛔ Absen ditutup. Buka " + schedText + "." + dayPart;
           else if (currentSchedule.enabled) {
             const secs = secondsUntilClose(currentSchedule.open, currentSchedule.close);
-            msg = "Mode Siswa: isi absen hari ini · " + schedText + " · ⏳ Tutup dalam " + formatCountdown(secs);
+            msg = "Mode Siswa: isi absen hari ini · " + schedText + " · ⏳ Tutup dalam " + formatCountdown(secs) + dayPart;
           } else {
-            msg = "Mode Siswa: isi absen hari ini (jadwal tidak aktif)";
+            msg = "Mode Siswa: isi absen hari ini (jadwal tidak aktif)" + dayPart;
           }
           return h("div", {
-            style: { marginTop: 16, padding: "12px 16px", borderRadius: 14, background: isRed ? "#fef2f2" : "#eff6ff", border: isRed ? "1px solid #fecaca" : "1px solid #bfdbfe", color: isRed ? "#991b1b" : "#1e40af", fontSize: 13, fontWeight: 600 }
+            style: { marginTop: 16, padding: "12px 16px", borderRadius: 14, background: isRed ? "#fef2f2" : "#eff6ff", border: isRed ? "1px solid #fecaca" : "1px solid #bfdbfe", color: isRed ? "#991b1b" : "#1e40af", fontSize: 13, fontWeight: 600, lineHeight: 1.45 }
           }, msg);
         })(),
         isAdmin && toInputDate(date) !== wibTodayStr() && h("div", {
@@ -3656,14 +4577,21 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
         isAdmin && (() => {
           const active = isDateActiveForCurrentSub();
           if (active) return null;
-          const daysLbl = currentSubDays.map(v => { const f = HARI_OPTIONS.find(x=>x.value===v); return f ? f.label : ""; }).join(", ");
+          const daysLbl = compactDaysLabel(currentSubDays);
           return h("div", {
             style: { marginTop: 16, padding: "12px 16px", borderRadius: 14, background: "#fff7ed", border: "1px solid #fed7aa", color: "#9a3412", fontSize: 13, fontWeight: 600, lineHeight: 1.5 }
           }, ["📴 Tanggal ", h("strong", null, formatDateID(date)), " bukan hari aktif sub ini. Hari aktif: ", h("strong", null, daysLbl), "."]);
         })(),
 
-        h("div", { style: { marginTop:24, display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:12 } },
-         ["HADIR","SAKIT","IZIN","ALFA"].map(k => {
+        (isAdmin || (siswaUi && siswaUi.showStatusCards !== false)) && h("div", { style: { marginTop:24, display:"flex", flexDirection:"row", direction:"ltr", gap:10, overflowX:"auto", WebkitOverflowScrolling:"touch", paddingBottom: 4, scrollSnapType: "x mandatory" } },
+         ["HADIR","SAKIT","IZIN","ALFA"].slice().sort((a,b) => {
+           const ca = counts[a] || 0, cb = counts[b] || 0;
+           // Non-zero dulu (terbesar → terkecil), baru yang 0
+           if (ca > 0 && cb === 0) return -1;
+           if (cb > 0 && ca === 0) return 1;
+           if (cb !== ca) return cb - ca;
+           return ["HADIR","SAKIT","IZIN","ALFA"].indexOf(a) - ["HADIR","SAKIT","IZIN","ALFA"].indexOf(b);
+         }).map(k => {
   const st = STATUS[k];
   return h("div", { 
     key: k, 
@@ -3671,7 +4599,8 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
     style: { 
       borderRadius:16, background:"#fff", border:"1px solid rgba(0,0,0,.05)", 
       boxShadow:"0 6px 24px rgba(0,0,0,.04)", padding:"14px 16px", 
-      cursor: "pointer", transition: "all .2s" 
+      cursor: "pointer", transition: "all .2s",
+      flex: "1 0 110px", minWidth: 110, maxWidth: 160, scrollSnapAlign: "start"
     },
     onMouseEnter: e => { e.currentTarget.style.transform = "translateY(-2px)"; e.currentTarget.style.boxShadow = "0 8px 30px rgba(0,0,0,.08)"; },
     onMouseLeave: e => { e.currentTarget.style.transform = "translateY(0)"; e.currentTarget.style.boxShadow = "0 6px 24px rgba(0,0,0,.04)"; }
@@ -3719,8 +4648,8 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
         ]),
 
           h("div", { style:{ marginTop:20, display:"flex", gap:10, flexWrap:"wrap", alignItems:"center" } }, [
-        h("button", { onClick: openBulkIzin, style: { height:44, padding:"0 18px", borderRadius:12, background:"#fff", border:"1px solid rgba(59,130,246,.35)", fontWeight:700, fontSize:13, color:"#1e40af", boxShadow:"0 1px 2px rgba(0,0,0,.05)", cursor:"pointer", display:"flex", alignItems:"center", gap:6 } }, "ℹ️ Izin Masal"),
-        h("button", {
+        (isAdmin || (siswaUi && siswaUi.showIzinMasal)) && h("button", { onClick: openBulkIzin, style: { height:44, padding:"0 18px", borderRadius:12, background:"#fff", border:"1px solid rgba(59,130,246,.35)", fontWeight:700, fontSize:13, color:"#1e40af", boxShadow:"0 1px 2px rgba(0,0,0,.05)", cursor:"pointer", display:"flex", alignItems:"center", gap:6 } }, "ℹ️ Izin Masal"),
+        (isAdmin || (siswaUi && siswaUi.showBelumAbsen)) && h("button", {
   onClick: () => { if (loadingFb) return; setBelumAbsenSearch(""); setShowBelumAbsen(true); },
   disabled: loadingFb,
   title: loadingFb ? "Sedang memuat data..." : (belum > 0 ? "Lihat siapa yang belum absen" : "Semua sudah diabsen"),
@@ -3739,6 +4668,27 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
   loadingFb ? "⏳ Memuat..." : "👀 Belum Absen",
   (!loadingFb && belum > 0) ? " (" + belum + ")" : ""
 ]),
+          (customGroups || []).length > 0 && (isAdmin || (siswaUi && siswaUi.showSortirGrup)) && h("button", {
+            onClick: () => {
+              if (loadingFb) return;
+              setGroupAbsenSearch("");
+              setGroupAbsenFilter("all");
+              setShowGroupAbsen(true);
+            },
+            disabled: loadingFb,
+            title: "Absen / lihat per grup custom",
+            style: {
+              height:44, padding:"0 18px", borderRadius:12,
+              background: "#fff",
+              border: "1px solid rgba(124,58,237,.35)",
+              fontWeight:700, fontSize:13,
+              color: "#6d28d9",
+              boxShadow:"0 1px 2px rgba(0,0,0,.05)",
+              cursor: loadingFb ? "not-allowed" : "pointer",
+              display:"flex", alignItems:"center", gap:6,
+              opacity: loadingFb ? 0.6 : 1
+            }
+          }, "🏷 Sortir Grup"),
           isAdmin && h("button", { onClick: openAlfaConfirm, style: { height:44, padding:"0 18px", borderRadius:12, background:"#fff", border:"1px solid rgba(239,68,68,.25)", fontWeight:700, fontSize:13, color:"#b91c1c", boxShadow:"0 1px 2px rgba(0,0,0,.05)", cursor:"pointer" } }, "⚠ Alfakan"),
           isAdmin && h("button", {
             onClick: () => setShowLiburConfirm(true),
@@ -3773,7 +4723,31 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
           h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, flexWrap: "wrap", gap: 8 } }, [
             h("div", null, [
               h("div", { style: { fontSize: 14, fontWeight: 800 } }, "Kelola Anggota — " + batchLabel),
-              h("div", { style: { fontSize: 12, color: "rgba(0,0,0,.4)", fontWeight: 500 } }, `Total ${students.length} orang • Sinkron Firebase • Urut A–Z`)
+              h("div", { style: { fontSize: 12, color: "rgba(0,0,0,.4)", fontWeight: 500, marginBottom: 8 } }, `Total ${students.length} orang • Urutan: ${orderMode === "custom" ? "Custom (global)" : "A–Z"}`),
+              h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 } }, [
+                h("button", {
+                  onClick: () => {
+                    skipOrderSave.current = false;
+                    setOrderMode("az");
+                    // push langsung biar semua device ikut
+                    try { db.ref(orderModePath(batchKey)).set("az"); } catch {}
+                  },
+                  style: { height: 30, padding: "0 12px", borderRadius: 999, border: orderMode === "az" ? "none" : "1px solid #e2e8f0", background: orderMode === "az" ? "#0f172a" : "#fff", color: orderMode === "az" ? "#fff" : "#64748b", fontWeight: 800, fontSize: 11, cursor: "pointer" }
+                }, "🔤 A–Z"),
+                h("button", {
+                  onClick: () => {
+                    const base = applyStudentOrder(students, studentOrder, studentOrder && studentOrder.length ? "custom" : "az");
+                    skipOrderSave.current = false;
+                    setOrderMode("custom");
+                    setStudentOrder(base);
+                    try {
+                      db.ref(orderModePath(batchKey)).set("custom");
+                      db.ref(orderPath(batchKey)).set(base);
+                    } catch {}
+                  },
+                  style: { height: 30, padding: "0 12px", borderRadius: 999, border: orderMode === "custom" ? "none" : "1px solid #e2e8f0", background: orderMode === "custom" ? "#0f172a" : "#fff", color: orderMode === "custom" ? "#fff" : "#64748b", fontWeight: 800, fontSize: 11, cursor: "pointer" }
+                }, "↕️ Custom")
+              ])
             ]),
             h("div", { style: { display: "flex", gap: 8 } }, [
               h("button", { onClick: () => { setShowAddForm(v => !v); setTimeout(() => addInputRef.current?.focus(), 80); }, style: { height: 36, padding: "0 14px", borderRadius: 10, border: "none", background: theme.accent, color: "#fff", fontWeight: 700, fontSize: 12, cursor: "pointer" } }, showAddForm ? "Tutup" : "+ Tambah"),
@@ -3789,25 +4763,67 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
           ]),
           h("div", { style: { maxHeight: 240, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 } },
             students.length === 0 && h("div", { style: { padding: 20, textAlign: "center", color: "#94a3b8", fontSize: 13, fontWeight: 600 } }, "Belum ada anggota."),
-            students.map((name, i) => {
+            applyStudentOrder(students, studentOrder, orderMode).map((name, i, arr) => {
               const g = (genders[name] || "").toUpperCase();
               const isL = g === "L" || g === "M" || g === "COWOK" || g === "IKHWAN";
               const isP = g === "P" || g === "F" || g === "CEWEK" || g === "AKHWAT";
-              return h("div", { key: name, style: { display: "flex", alignItems: "center", gap: 8, padding: "10px 12px", borderRadius: 12, background: i % 2 === 0 ? "#f8fafc" : "#fff", border: "1px solid rgba(0,0,0,.04)" } }, [
-                h("span", { style: { width: 26, height: 26, borderRadius: 999, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 800, background: "#e2e8f0", color: "#475569" } }, i + 1),
-                h("span", { style: { flex: 1, fontWeight: 700, fontSize: 14, color: "#1e293b", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, name),
-                currentTrackGender && h("button", {
-                  onClick: () => setGenders(prev => ({ ...prev, [name]: isL ? "" : "L" })),
-                  title: "Tandai Ikhwan",
-                  style: { width: 30, height: 30, borderRadius: 8, border: isL ? "none" : "1px solid #bfdbfe", background: isL ? "#3b82f6" : "#eff6ff", color: isL ? "#fff" : "#1e40af", fontSize: 12, fontWeight: 800, cursor: "pointer" }
-                }, "♂"),
-                currentTrackGender && h("button", {
-                  onClick: () => setGenders(prev => ({ ...prev, [name]: isP ? "" : "P" })),
-                  title: "Tandai Akhwat",
-                  style: { width: 30, height: 30, borderRadius: 8, border: isP ? "none" : "1px solid #fbcfe8", background: isP ? "#ec4899" : "#fdf2f8", color: isP ? "#fff" : "#9d174d", fontSize: 12, fontWeight: 800, cursor: "pointer" }
-                }, "♀"),
-                h("button", { onClick: () => openRename(name), title: "Ganti nama", style: { width: 32, height: 32, borderRadius: 8, border: "none", background: "rgba(59,130,246,.1)", color: "#2563eb", fontSize: 14, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" } }, "✏️"),
-                h("button", { onClick: () => setDeleteConfirm(name), title: "Hapus", style: { width: 32, height: 32, borderRadius: 8, border: "none", background: "rgba(239,68,68,.1)", color: "#dc2626", fontSize: 14, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" } }, "🗑")
+              const move = (dir) => {
+                skipOrderSave.current = false;
+                setOrderMode("custom");
+                setStudentOrder(prev => {
+                  const cur = applyStudentOrder(students, prev, "custom");
+                  const idx = cur.findIndex(x => x === name);
+                  if (idx < 0) return cur;
+                  const j = idx + dir;
+                  if (j < 0 || j >= cur.length) return cur;
+                  const next = [...cur];
+                  const tmp = next[idx]; next[idx] = next[j]; next[j] = tmp;
+                  try {
+                    db.ref(orderModePath(batchKey)).set("custom");
+                    db.ref(orderPath(batchKey)).set(next);
+                  } catch {}
+                  return next;
+                });
+              };
+              return h("div", { key: name, style: { padding: "12px 12px", borderRadius: 12, background: i % 2 === 0 ? "#f8fafc" : "#fff", border: "1px solid rgba(0,0,0,.06)" } }, [
+                h("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 8 } }, [
+                  h("span", { style: { width: 26, height: 26, borderRadius: 999, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 800, background: "#e2e8f0", color: "#475569" } }, i + 1),
+                  h("span", { style: { flex: 1, fontWeight: 800, fontSize: 14, color: "#0f172a", minWidth: 0, wordBreak: "break-word" } }, name),
+                  orderMode === "custom" && h("div", { style: { display: "flex", gap: 4, flexShrink: 0 } }, [
+                    h("button", { onClick: () => move(-1), disabled: i === 0, title: "Naik", style: { width: 28, height: 28, borderRadius: 8, border: "1px solid #e2e8f0", background: "#fff", cursor: i === 0 ? "not-allowed" : "pointer", opacity: i === 0 ? 0.35 : 1, fontSize: 12, fontWeight: 800 } }, "↑"),
+                    h("button", { onClick: () => move(1), disabled: i === arr.length - 1, title: "Turun", style: { width: 28, height: 28, borderRadius: 8, border: "1px solid #e2e8f0", background: "#fff", cursor: i === arr.length - 1 ? "not-allowed" : "pointer", opacity: i === arr.length - 1 ? 0.35 : 1, fontSize: 12, fontWeight: 800 } }, "↓")
+                  ])
+                ]),
+                h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingLeft: 34 } }, [
+                  currentTrackGender && h("button", {
+                    onClick: () => setGenders(prev => ({ ...prev, [name]: isL ? "" : "L" })),
+                    title: "Tandai Ikhwan",
+                    style: { height: 30, padding: "0 10px", borderRadius: 8, border: isL ? "none" : "1px solid #bfdbfe", background: isL ? "#3b82f6" : "#eff6ff", color: isL ? "#fff" : "#1e40af", fontSize: 12, fontWeight: 800, cursor: "pointer" }
+                  }, "♂ Ikhwan"),
+                  currentTrackGender && h("button", {
+                    onClick: () => setGenders(prev => ({ ...prev, [name]: isP ? "" : "P" })),
+                    title: "Tandai Akhwat",
+                    style: { height: 30, padding: "0 10px", borderRadius: 8, border: isP ? "none" : "1px solid #fbcfe8", background: isP ? "#ec4899" : "#fdf2f8", color: isP ? "#fff" : "#9d174d", fontSize: 12, fontWeight: 800, cursor: "pointer" }
+                  }, "♀ Akhwat"),
+                  (customGroups || []).length > 0 && h("select", {
+                    value: studentGroups[name] || "",
+                    onChange: e => {
+                      const v = e.target.value;
+                      setStudentGroups(prev => {
+                        const n = { ...prev };
+                        if (!v) delete n[name]; else n[name] = v;
+                        return n;
+                      });
+                    },
+                    title: "Label custom",
+                    style: { height: 30, minWidth: 120, padding: "0 8px", borderRadius: 8, border: "1px solid #e2e8f0", fontSize: 11, fontWeight: 700, background: "#fff", color: "#0f172a", outline: "none" }
+                  }, [
+                    h("option", { value: "" }, "— Grup —"),
+                    ...(customGroups || []).map(cg => h("option", { key: cg.id, value: cg.id }, (cg.emoji ? cg.emoji + " " : "") + cg.label))
+                  ]),
+                  h("button", { onClick: () => openRename(name), title: "Ganti nama", style: { height: 30, padding: "0 10px", borderRadius: 8, border: "none", background: "rgba(59,130,246,.1)", color: "#2563eb", fontSize: 12, fontWeight: 700, cursor: "pointer" } }, "✏️ Nama"),
+                  h("button", { onClick: () => setDeleteConfirm(name), title: "Hapus", style: { height: 30, padding: "0 10px", borderRadius: 8, border: "none", background: "rgba(239,68,68,.1)", color: "#dc2626", fontSize: 12, fontWeight: 700, cursor: "pointer" } }, "🗑 Hapus")
+                ])
               ]);
             })
           )
@@ -3823,18 +4839,26 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
             const st = normalizeStatus(attendance[name]);
             const meta = st ? STATUS[st] : null;
             const monthPct = (monthDominantMap && monthDominantMap[name]) || null;
-            return h("div", {
-              key: name,
+            const prevMarked = idx > 0 && !!normalizeStatus(attendance[list[idx - 1]]);
+            const showSudahHeader = (!!st) && (idx === 0 || !prevMarked);
+            const showBelumHeader = (!st) && idx === 0;
+            return h(React.Fragment, { key: name }, [
+              showBelumHeader && h("div", { style: { margin: "4px 0 8px", padding: "8px 12px", borderRadius: 10, background: "#fff7ed", border: "1px solid #fed7aa", fontSize: 12, fontWeight: 800, color: "#9a3412" } }, "⏳ Belum absen — absen dari sini lebih gampang"),
+              showSudahHeader && h("div", { style: { margin: "12px 0 8px", padding: "8px 12px", borderRadius: 10, background: "#f0fdf4", border: "1px solid #bbf7d0", fontSize: 12, fontWeight: 800, color: "#166534" } }, "✅ Sudah ada keterangan"),
+              h("div", {
+              key: name + "-card",
               "data-student-name": name,
-              style: {
-                borderRadius:20,
-                background: isCurrentLibur ? "#f1f5f9" : (meta ? meta.bg : "#fff"),
-                border: isCurrentLibur ? "2px solid #cbd5e1" : `2px solid ${meta ? meta.border : "rgba(0,0,0,.06)"}`,
-                padding:"16px 18px",
-                boxShadow:"0 8px 30px rgba(0,0,0,.04)",
-                transition:"all .3s",
-                filter: isCurrentLibur ? "grayscale(0.85)" : "none"
-              }
+              style: (() => {
+                const isLateCard = st === "HADIR" && !!hadirLate[name];
+                return {
+                  borderRadius:20,
+                  background: isLateCard ? "#f3f4f6" : (meta ? meta.bg : "#fff"),
+                  border: `2px solid ${isLateCard ? "#9ca3af" : (meta ? meta.border : "rgba(0,0,0,.06)")}`,
+                  padding:"16px 18px",
+                  boxShadow:"0 8px 30px rgba(0,0,0,.04)",
+                  transition:"all .3s"
+                };
+              })()
             }, [
               h("div", { style:{ display:"flex", gap:12, alignItems:"flex-start" } }, [
                 (() => {
@@ -3850,27 +4874,39 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
                 })(),
                 h("div", { style:{ minWidth:0, flex:1 } }, [
                   h("div", { style:{ display:"flex", alignItems:"center", gap:8, flexWrap:"wrap" } }, [
-                    h("span", { style: { fontWeight:800, fontSize:15, color: isCurrentLibur ? "#64748b" : (meta ? meta.text : "#111"), letterSpacing:"-0.025em" } }, name),
+                    h("span", { style: { fontWeight:800, fontSize:15, color: (st==="HADIR" && hadirLate[name]) ? "#4b5563" : (meta ? meta.text : "#111"), letterSpacing:"-0.025em" } }, name),
                     currentTrackGender && (() => {
                       const g = (genders[name] || "").toUpperCase();
                       if (g === "L" || g === "M" || g === "COWOK" || g === "IKHWAN") return h("span", { style: { fontSize: 10, fontWeight: 800, padding: "2px 6px", borderRadius: 999, background: "#dbeafe", color: "#1e40af" } }, "♂");
                       if (g === "P" || g === "F" || g === "CEWEK" || g === "AKHWAT") return h("span", { style: { fontSize: 10, fontWeight: 800, padding: "2px 6px", borderRadius: 999, background: "#fce7f3", color: "#9d174d" } }, "♀");
                       return null;
                     })(),
-                    (st && meta) ? h("span", { key: st + "-" + (izinReasons[name] || ""), className: "status-chip-pop", style: { fontSize:10, fontWeight:800, letterSpacing:"0.1em", padding:"2px 8px", borderRadius:999, background:"#fff", border: `1px solid ${meta.border}`, color: meta.text } }, `${meta.icon} ${st}`)
+                    (st && meta) ? h("span", { key: st + "-" + (izinReasons[name] || "") + (hadirLate[name]?"-L":""), className: "status-chip-pop", style: { fontSize:10, fontWeight:800, letterSpacing:"0.1em", padding:"2px 8px", borderRadius:999, background:"#fff", border: `1px solid ${st==="HADIR" && hadirLate[name] ? "#9ca3af" : meta.border}`, color: st==="HADIR" && hadirLate[name] ? "#4b5563" : meta.text } }, `${st==="HADIR" && hadirLate[name] ? "☑️" : meta.icon} ${st}${st==="HADIR" && hadirLate[name] ? " TELAT" : ""}`)
                       : h("span", { style: { fontSize:10, fontWeight:700, letterSpacing:"0.1em", padding:"2px 8px", borderRadius:999, background:"rgba(0,0,0,.04)", color:"rgba(0,0,0,.3)" } }, "BELUM"),
+                    (() => {
+                      const gid = studentGroups[name];
+                      if (!gid || !(customGroups || []).length) return null;
+                      const gdef = (customGroups || []).find(x => String(x.id) === String(gid));
+                      if (!gdef) return null;
+                      return h("span", { style: { fontSize:10, fontWeight:800, padding:"2px 8px", borderRadius:999, background: (gdef.color || "#2563eb") + "22", color: gdef.color || "#2563eb", border: "1px solid " + (gdef.color || "#2563eb") + "55" } }, (gdef.emoji ? gdef.emoji + " " : "") + gdef.label);
+                    })(),
                     isAdmin && h("button", { onClick: () => openEditStudent(name), title: "Edit absensi", style: { marginLeft: "auto", flexShrink: 0, height: 26, padding: "0 10px", borderRadius: 999, border: "1px solid rgba(0,0,0,.12)", background: "#fff", color: "#0f172a", fontWeight: 800, fontSize: 10, cursor: "pointer", display: "flex", alignItems: "center", gap: 4 } }, "✏️ EDIT")
                   ]),
                   h("div", { style:{ marginTop:2, fontSize:11, fontWeight:500, color:"rgba(0,0,0,.4)" } },
-                    st === "IZIN" && izinReasons[name] ? `Izin: ${izinReasons[name]}` : (st ? `Status: ${st}` : "Pilih status")),
-                  h("div", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 6, flexWrap: "wrap" } }, [
+                    st === "IZIN" && izinReasons[name]
+                      ? `Izin: ${izinReasons[name]}`
+                      : (st === "HADIR" && hadirTimes[name]
+                          ? (`Status: HADIR · jam ${hadirTimes[name]}` + (hadirLate[name] ? " · telat" : ""))
+                          : (st ? `Status: ${st}` : "Pilih status"))),
+                  (isAdmin || (siswaUi && siswaUi.showHistoryDots !== false)) && h("div", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 6, flexWrap: "wrap" } }, [
                     h("div", { className: "history-dots", title: "Riwayat 7 hari", style: { marginTop: 0 } }, [
                       h("span", { className: "history-dots-label" }, "7H"),
                       ...last7DateStrs(date).map(ds => {
                         const dayMap = historyMap[ds] || {};
                         let s = dayMap[name];
                         if (ds === dateStr) s = attendance[name] || s || null;
-                        return h("span", { key: ds, className: "history-dot", title: ds + (s ? (" · " + s) : " · -"), style: { background: dotColor(s) } });
+                        const lateDot = ds === dateStr && s === "HADIR" && !!hadirLate[name];
+                        return h("span", { key: ds, className: "history-dot", title: ds + (s ? (" · " + s + (lateDot ? " telat" : "")) : " · -"), style: { background: isCurrentLibur && ds === dateStr ? "#94a3b8" : dotColor(s, lateDot) } });
                       })
                     ]),
                     monthPct && h("span", {
@@ -3886,13 +4922,13 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
                   ])
                 ])
               ]),
-              h("div", { style: { marginTop:14, display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:8, opacity: isCurrentLibur ? 0.45 : 1 } },
+              (isAdmin || (siswaUi && siswaUi.canMarkStatus !== false)) && h("div", { style: { marginTop:14, display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:8 } },
                 ["HADIR","SAKIT","IZIN","ALFA"].map(k => {
                   const active = !isCurrentLibur && st === k;
                   const s = STATUS[k];
                   return h("button", {
                     key: k, onClick: () => setStatus(name, k), disabled: loadingFb || isCurrentLibur,
-                    style: { height:36, borderRadius:12, fontSize:11, fontWeight:800, letterSpacing:"0.08em", border: active ? "none" : "1px solid rgba(0,0,0,.1)", background: active ? s.solid : "#fff", color: active ? "#fff" : "rgba(0,0,0,.6)", boxShadow: active ? "0 4px 14px rgba(0,0,0,.15)" : "none", cursor: (loadingFb || isCurrentLibur) ? "not-allowed" : "pointer", transition:"all .15s", opacity: loadingFb ? 0.55 : 1 }
+                    style: { height:36, borderRadius:12, fontSize:11, fontWeight:800, letterSpacing:"0.08em", border: active ? "none" : "1px solid rgba(0,0,0,.1)", background: active ? ((k==="HADIR" && hadirLate[name]) ? "#9ca3af" : s.solid) : "#fff", color: active ? "#fff" : "rgba(0,0,0,.6)", boxShadow: active ? "0 4px 14px rgba(0,0,0,.15)" : "none", cursor: loadingFb ? "wait" : "pointer", transition:"all .15s", opacity: loadingFb ? 0.55 : 1 }
                   }, k);
                 })
               ),
@@ -3900,6 +4936,7 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
                 h("div", { style: { fontSize: 12, fontWeight: 700, color: "#1e3a8a", minWidth: 0 } }, `${izinEmoji(izinReasons[name])} ${izinReasons[name]}`),
                 isAdmin && h("button", { onClick: () => setChangeReasonConfirm(name), style: { flexShrink: 0, padding: "4px 10px", borderRadius: 8, fontSize: 11, fontWeight: 700, border: "1px solid rgba(59,130,246,.35)", background: "#fff", color: "#1e40af", cursor: "pointer" } }, "Ganti")
               ])
+            ])
             ]);
           })
         ),
@@ -3912,11 +4949,22 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
             ]),
             h("div", { style:{ fontSize:11, fontWeight:700, letterSpacing:"0.1em", color:"rgba(0,0,0,.3)" } }, `${counts.HADIR}✅${counts.SAKIT}🆘${counts.IZIN}ℹ️${counts.ALFA}❌`)
           ]),
-          isAdmin && h("div", { style: { display: "grid", gap: 10 } }, [
-            h("button", { onClick: () => handleCopy("1"), style: { width:"100%", height:56, borderRadius:16, border:"none", background: theme.accent, color:"#fff", fontWeight:800, fontSize:15, boxShadow:"0 10px 24px rgba(0,0,0,.18)", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", gap:8 } }, ["⎙", " ", "Salin Format 1"]),
-            h("button", { onClick: () => handleCopy("2"), style: { width:"100%", height:56, borderRadius:16, border:`2px solid ${theme.accent}`, background:"#fff", color: theme.accentDark || theme.accent, fontWeight:800, fontSize:15, cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", gap:8 } }, ["⎙", " ", "Salin Format 2"])
+          h("div", { style: { display: "grid", gap: 10 } }, [
+            isAdmin && h("button", {
+              onClick: () => {
+                setCopyTplDraft({
+                  header: (copyTemplate && copyTemplate.header) || "",
+                  totals: (copyTemplate && copyTemplate.totals) || "",
+                  footer: (copyTemplate && copyTemplate.footer) || ""
+                });
+                setShowCopyTemplate(true);
+              },
+              style: { width:"100%", height:48, borderRadius:14, border:"1px dashed #a5b4fc", background:"#eef2ff", color:"#3730a3", fontWeight:800, fontSize:14, cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", gap:8 }
+            }, ["📝", " ", "Template Salin", (copyTemplate && (copyTemplate.header || copyTemplate.totals || copyTemplate.footer)) ? " · aktif" : ""]),
+            (isAdmin || (siswaUi && siswaUi.showSalinFormat)) && h("button", { onClick: () => setShowSalinLocalMenu(true), style: { width:"100%", height:56, borderRadius:16, border:"none", background: theme.accent, color:"#fff", fontWeight:800, fontSize:15, boxShadow:"0 10px 24px rgba(0,0,0,.18)", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", gap:8 } }, ["⎙", " ", "Salin Format 1"]),
+            (isAdmin || (siswaUi && siswaUi.showSalinFormat)) && h("button", { onClick: () => setShowSalinFormat2Menu(true), style: { width:"100%", height:56, borderRadius:16, border:`2px solid ${theme.accent}`, background:"#fff", color: theme.accentDark || theme.accent, fontWeight:800, fontSize:15, cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", gap:8 } }, ["⎙", " ", "Salin Format 2"])
           ]),
-          h("div", { style: { marginTop:12, textAlign:"center", fontSize:11, fontWeight:500, color:"rgba(0,0,0,.3)" } }, `Format 1: kategori • Format 2: per siswa + emoji • Total ${list.length} orang`)
+          h("div", { style: { marginTop:12, textAlign:"center", fontSize:11, fontWeight:500, color:"rgba(0,0,0,.3)" } }, `Format 1: kategori / A–Z • Format 2: Ikhwan–Akhwat / grup • Total ${list.length} orang`)
         ])
       ]),
 
@@ -3995,7 +5043,26 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
       ])
     ]),
 
-    izinPopup && h("div", { style: { position:"fixed", inset:0, zIndex:160, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+    hadirTimePopup && h("div", { style: { position:"fixed", inset:0, zIndex:220, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => { setHadirTimePopup(null); setHadirTimeTemp(""); }, style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:360, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
+        h("button", { onClick: () => { setHadirTimePopup(null); setHadirTimeTemp(""); }, style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14 } }, "✕"),
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:4 } }, "⏰ Jam Hadir"),
+        h("div", { style:{ fontSize:13, color:"#64748b", fontWeight:600, marginBottom:16 } }, ["Untuk ", h("strong", null, hadirTimePopup.name)]),
+        h("input", {
+          type: "time",
+          value: hadirTimeTemp || "",
+          onChange: e => setHadirTimeTemp(e.target.value),
+          style: { width: "100%", height: 52, padding: "0 14px", borderRadius: 14, border: "2px solid #bbf7d0", fontSize: 20, fontWeight: 800, textAlign: "center", outline: "none", background: "#f0fdf4", color: "#14532d", marginBottom: 16 }
+        }),
+        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
+          h("button", { onClick: () => { setHadirTimePopup(null); setHadirTimeTemp(""); }, style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, color:"#3f3f46", cursor:"pointer" } }, "Batal"),
+          h("button", { onClick: () => applyHadirWithTime(hadirTimePopup.name, hadirTimeTemp), style: { borderRadius:999, background:"#16a34a", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:800, cursor:"pointer" } }, "Simpan Hadir")
+        ])
+      ])
+    ]),
+
+    izinPopup && h("div", { style: { position:"fixed", inset:0, zIndex:220, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
       h("div", { onClick: () => { setIzinPopup(null); setIzinCustomTemp(""); }, style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
       h("div", { style: { position:"relative", width:"100%", maxWidth:400, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease", maxHeight: "90vh", overflowY: "auto" } }, [
         h("button", { onClick: () => { setIzinPopup(null); setIzinCustomTemp(""); }, style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14 } }, "✕"),
@@ -4243,7 +5310,9 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
   },
   style: { height:40, padding:"0 16px", borderRadius:10, border:"1px solid #cbd5e1", background:"#fff", color:"#0f172a", fontWeight:700, fontSize:13, cursor:"pointer" }
 }, "📋 Salin Rekap"),
-  h("button", { onClick: exportAllProgramsXlsxRapi, style: { height:40, padding:"0 16px", borderRadius:10, border:"1px solid #16a34a", background:"#f0fdf4", color:"#15803d", fontWeight:700, fontSize:13, cursor:"pointer" } }, "📥 Ekspor Gabungan Rapi")
+  h("button", { onClick: exportCurrentBatchXlsx, style: { height:40, padding:"0 14px", borderRadius:10, border:"1px solid #0ea5e9", background:"#f0f9ff", color:"#0369a1", fontWeight:700, fontSize:12, cursor:"pointer" } }, "📥 Sub Ini"),
+  h("button", { onClick: openExportPicker, style: { height:40, padding:"0 14px", borderRadius:10, border:"1px solid #8b5cf6", background:"#f5f3ff", color:"#6d28d9", fontWeight:700, fontSize:12, cursor:"pointer" } }, "📥 Pilih Sub…"),
+  h("button", { onClick: exportAllProgramsXlsxRapi, style: { height:40, padding:"0 14px", borderRadius:10, border:"1px solid #16a34a", background:"#f0fdf4", color:"#15803d", fontWeight:700, fontSize:12, cursor:"pointer" } }, "📥 Semua")
 ])
           ])
         ]),
@@ -4272,12 +5341,16 @@ const sheetLabel = getProgramLabel(programConfig, p) + " " + getSubLabel(program
                     h("td", { style: { padding:"6px", fontWeight:700, position:"sticky", left:0, background:"#fff", whiteSpace:"nowrap" } }, n),
                     ...dashboardData.dates.map(ds => {
                       const st = (dashboardData.matrix[n] && dashboardData.matrix[n][ds]) || null;
-                      let bg = "transparent", color = "#94a3b8";
-                      if (st === "HADIR") { bg = "#dcfce7"; color = "#166534"; }
-                      else if (st === "IZIN") { bg = "#dbeafe"; color = "#1e40af"; }
-                      else if (st === "SAKIT") { bg = "#f3e8ff"; color = "#6b21a8"; }
-                      else if (st === "ALFA") { bg = "#fee2e2"; color = "#991b1b"; }
-                      return h("td", { key: ds, title: ds + (st ? (" · " + st) : " · Belum"), style: { textAlign:"center", padding:"4px 2px", background: bg, color, fontWeight:800, fontSize:10 } }, statusShort(st));
+                      const isLate = !!(dashboardData.lateMap && dashboardData.lateMap[n] && dashboardData.lateMap[n][ds]);
+                      let bg = "#fff", color = "#94a3b8";
+                      if (st === "HADIR") {
+                        if (isLate) { bg = "#e5e7eb"; color = "#4b5563"; }
+                        else { bg = "#dcfce7"; color = "#166534"; }
+                      }
+                      if (st === "IZIN") { bg = "#dbeafe"; color = "#1e40af"; }
+                      if (st === "SAKIT") { bg = "#f3e8ff"; color = "#6b21a8"; }
+                      if (st === "ALFA") { bg = "#fee2e2"; color = "#b91c1c"; }
+                      return h("td", { key: ds, title: ds + (st ? (" · " + st + (isLate ? " telat" : "")) : " · Belum"), style: { textAlign:"center", padding:"4px 2px", background: bg, color, fontWeight:800, fontSize:10 } }, statusShort(st));
                     }),
                     h("td", { style:{ textAlign:"center", fontWeight:800, color:"#16a34a", padding:"4px" } }, t.HADIR),
                     h("td", { style:{ textAlign:"center", fontWeight:800, color:"#2563eb", padding:"4px" } }, t.IZIN),
@@ -4540,7 +5613,119 @@ statusListModal && h("div", { style: { position:"fixed", inset:0, zIndex:195, di
     })()
   ])
 ]),
-showBelumAbsen && h("div", { style: { position:"fixed", inset:0, zIndex:195, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+
+    showGroupAbsen && h("div", { style: { position:"fixed", inset:0, zIndex:195, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => setShowGroupAbsen(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:460, maxHeight:"88vh", borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease", display:"flex", flexDirection:"column" } }, [
+        h("button", { onClick: () => setShowGroupAbsen(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14 } }, "✕"),
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:4, paddingRight:30 } }, "🏷 Sortir Grup"),
+        h("div", { style:{ fontSize:12, color:"#64748b", marginBottom:12, fontWeight:600, lineHeight: 1.5 } }, [batchLabel, " · ", formatDateAbsensi(date)]),
+        h("div", { style:{ display:"flex", gap:6, flexWrap:"wrap", marginBottom:12 } }, [
+          h("button", {
+            onClick: () => setGroupAbsenFilter("all"),
+            style: { height:32, padding:"0 12px", borderRadius:999, border: groupAbsenFilter==="all" ? "none" : "1px solid #e2e8f0", background: groupAbsenFilter==="all" ? "#0f172a" : "#fff", color: groupAbsenFilter==="all" ? "#fff" : "#64748b", fontWeight:800, fontSize:11, cursor:"pointer" }
+          }, "Semua"),
+          ...(customGroups || []).map(cg => h("button", {
+            key: cg.id,
+            onClick: () => setGroupAbsenFilter(String(cg.id)),
+            style: { height:32, padding:"0 12px", borderRadius:999, border: String(groupAbsenFilter)===String(cg.id) ? "none" : "1px solid #e2e8f0", background: String(groupAbsenFilter)===String(cg.id) ? (cg.color || "#7c3aed") : "#fff", color: String(groupAbsenFilter)===String(cg.id) ? "#fff" : "#64748b", fontWeight:800, fontSize:11, cursor:"pointer" }
+          }, (cg.emoji ? cg.emoji + " " : "") + cg.label)),
+          h("button", {
+            onClick: () => setGroupAbsenFilter("none"),
+            style: { height:32, padding:"0 12px", borderRadius:999, border: groupAbsenFilter==="none" ? "none" : "1px solid #e2e8f0", background: groupAbsenFilter==="none" ? "#64748b" : "#fff", color: groupAbsenFilter==="none" ? "#fff" : "#64748b", fontWeight:800, fontSize:11, cursor:"pointer" }
+          }, "❓ Belum ditandai")
+        ]),
+        h("input", {
+          type: "search",
+          value: groupAbsenSearch,
+          onChange: e => setGroupAbsenSearch(e.target.value),
+          placeholder: "Cari nama...",
+          style: { width:"100%", height:42, padding:"0 14px", borderRadius:12, border:"1px solid #e2e8f0", fontSize:14, fontWeight:600, outline:"none", marginBottom:12, boxSizing:"border-box" }
+        }),
+        h("div", { style:{ flex:1, overflowY:"auto", maxHeight:"48vh", border:"1px solid #f1f5f9", borderRadius:14 } },
+          groupAbsenFiltered.length === 0
+            ? h("div", { style:{ padding:28, textAlign:"center", color:"#94a3b8", fontWeight:600, fontSize:13 } }, "Tidak ada anggota di filter ini")
+            : groupAbsenFiltered.map((name, i) => {
+                const st = normalizeStatus(attendance[name]);
+                const meta = st ? STATUS[st] : null;
+                return h("div", { key: name, style:{ display:"flex", alignItems:"center", gap:10, padding:"10px 14px", borderBottom: i < groupAbsenFiltered.length-1 ? "1px solid #f1f5f9" : "none" } }, [
+                  h("span", { style:{ width:26, height:26, borderRadius:999, flexShrink:0, display:"flex", alignItems:"center", justifyContent:"center", fontSize:11, fontWeight:800, background:"#e2e8f0", color:"#475569" } }, i+1),
+                  h("div", { style:{ flex:1, minWidth:0 } }, [
+                    h("div", { style:{ fontWeight:800, fontSize:13, color:"#0f172a", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" } }, name),
+                    h("div", { style:{ fontSize:11, fontWeight:600, color: meta ? meta.text : "#94a3b8" } }, st ? (st + (st==="HADIR" && hadirLate[name] ? " · telat" : "") + (st==="IZIN" && izinReasons[name] ? " · "+izinReasons[name] : "")) : "BELUM ABSEN")
+                  ]),
+                  h("div", { style:{ display:"flex", gap:4, flexShrink:0 } }, [
+                    h("button", { onClick: () => setStatus(name, "HADIR"), title:"Hadir", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(34,197,94,.4)", background: st==="HADIR"?"#dcfce7":"#f0fdf4", cursor:"pointer", fontSize:14 } }, "✅"),
+                    h("button", { onClick: () => setStatus(name, "IZIN"), title:"Izin", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(59,130,246,.4)", background: st==="IZIN"?"#dbeafe":"#eff6ff", cursor:"pointer", fontSize:14 } }, "ℹ️"),
+                    h("button", { onClick: () => setStatus(name, "SAKIT"), title:"Sakit", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(168,85,247,.4)", background: st==="SAKIT"?"#f3e8ff":"#faf5ff", cursor:"pointer", fontSize:14 } }, "🆘"),
+                    h("button", { onClick: () => setStatus(name, "ALFA"), title:"Alfa", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(239,68,68,.4)", background: st==="ALFA"?"#fee2e2":"#fef2f2", cursor:"pointer", fontSize:14 } }, "❌")
+                  ])
+                ]);
+              })
+        ),
+        h("div", { style:{ fontSize:12, fontWeight:700, color:"#64748b", marginTop:12, textAlign:"center" } },
+          groupAbsenFiltered.length !== groupAbsenList.length
+            ? (groupAbsenFiltered.length + " dari " + groupAbsenList.length + " (difilter)")
+            : (groupAbsenList.length + " anggota")
+        )
+      ])
+    ]),
+
+    showCopyTemplate && h("div", { style: { position:"fixed", inset:0, zIndex:200, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => setShowCopyTemplate(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:420, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
+        h("button", { onClick: () => setShowCopyTemplate(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", fontSize:14 } }, "✕"),
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:4, paddingRight:28 } }, "📝 Template Salin"),
+        h("div", { style:{ fontSize:12, color:"#64748b", marginBottom:10, fontWeight:600, lineHeight:1.45 } },
+          "Berlaku untuk: " + batchLabel + ". Struktur: Header → Isi (otomatis) → Jumlah Absen → Footer. Kosongkan = default."
+        ),
+        h("div", { style:{ fontSize:11, color:"#6366f1", marginBottom:12, fontWeight:700, lineHeight:1.5, background:"#eef2ff", padding:"8px 10px", borderRadius:10 } },
+          "Kode: /date /sub /program /batch /kelas · /hadir /izin /sakit /alfa /anggota"
+        ),
+        h("div", { style:{ fontSize:12, fontWeight:800, color:"#0f172a", marginBottom:6 } }, "1. Header"),
+        h("textarea", {
+          value: copyTplDraft.header || "",
+          onChange: e => setCopyTplDraft(prev => ({ ...prev, header: e.target.value })),
+          placeholder: "Assalamualaikum...\nIzin melaporkan Absensi /sub /program\n_Hari/Tanggal: /date_",
+          rows: 3,
+          style: { width:"100%", padding:12, borderRadius:12, border:"1px solid #e2e8f0", fontSize:13, fontWeight:600, outline:"none", resize:"vertical", boxSizing:"border-box", marginBottom:12, fontFamily:"Inter,monospace" }
+        }),
+        h("div", { style:{ fontSize:11, color:"#94a3b8", fontWeight:700, marginBottom:10, lineHeight:1.4 } }, "2. Isi = daftar nama otomatis (Format 1 / 2) — tidak diubah di sini"),
+        h("div", { style:{ fontSize:12, fontWeight:800, color:"#0f172a", marginBottom:6 } }, "3. Jumlah Absen"),
+        h("textarea", {
+          value: copyTplDraft.totals || "",
+          onChange: e => setCopyTplDraft(prev => ({ ...prev, totals: e.target.value })),
+          placeholder: "✅ = Hadir (/hadir Orang)\nℹ️ = Izin (/izin Orang)\n🆘 = Sakit (/sakit Orang)\n❌ = Alfa (/alfa Orang)\n\nTOTAL PESERTA : /anggota ORANG",
+          rows: 5,
+          style: { width:"100%", padding:12, borderRadius:12, border:"1px solid #e2e8f0", fontSize:13, fontWeight:600, outline:"none", resize:"vertical", boxSizing:"border-box", marginBottom:12, fontFamily:"Inter,monospace" }
+        }),
+        h("div", { style:{ fontSize:12, fontWeight:800, color:"#0f172a", marginBottom:6 } }, "4. Footer (opsional)"),
+        h("textarea", {
+          value: copyTplDraft.footer || "",
+          onChange: e => setCopyTplDraft(prev => ({ ...prev, footer: e.target.value })),
+          placeholder: "Sekian laporan kami\nWassalamu'alaikum warahmatullahi wabarakatuh",
+          rows: 2,
+          style: { width:"100%", padding:12, borderRadius:12, border:"1px solid #e2e8f0", fontSize:13, fontWeight:600, outline:"none", resize:"vertical", boxSizing:"border-box", marginBottom:16, fontFamily:"Inter,monospace" }
+        }),
+        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr 1fr", gap:8 } }, [
+          h("button", {
+            onClick: () => { setCopyTplDraft({ header:"", totals:"", footer:"" }); },
+            style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 10px", fontSize:12, fontWeight:700, cursor:"pointer" }
+          }, "Reset"),
+          h("button", {
+            onClick: () => setShowCopyTemplate(false),
+            style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 10px", fontSize:12, fontWeight:700, cursor:"pointer" }
+          }, "Batal"),
+          h("button", {
+            onClick: saveCopyTemplateNow,
+            style: { borderRadius:999, background:"#0f172a", border:"none", color:"#fff", padding:"12px 10px", fontSize:12, fontWeight:700, cursor:"pointer" }
+          }, "Simpan")
+        ])
+      ])
+    ]),
+
+
+    showBelumAbsen && h("div", { style: { position:"fixed", inset:0, zIndex:195, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
   h("div", { onClick: () => setShowBelumAbsen(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
   h("div", { style: { position:"relative", width:"100%", maxWidth:460, maxHeight:"88vh", borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease", display:"flex", flexDirection:"column" } }, [
     h("button", { onClick: () => setShowBelumAbsen(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14 } }, "✕"),
@@ -4592,15 +5777,8 @@ h("button", {
             inputMode: "search",
             value: belumAbsenSearch,
             onChange: e => setBelumAbsenSearch(e.target.value),
-            onBlur: e => {
-              // Jangan biarkan blur "mengosongkan" persepsi; restore fokus jika modal masih terbuka
-              // (kecuali user sengaja tap di luar / tutup modal)
-            },
             placeholder: "Cari nama...",
             autoComplete: "off",
-            autoCorrect: "off",
-            autoCapitalize: "off",
-            enterKeyHint: "search",
             style: { width: "100%", height: 38, padding: "0 12px", borderRadius: 10, border: "1px solid #cbd5e1", fontSize: 13, fontWeight: 600, outline: "none", marginBottom: 10 }
           }),
 
@@ -4625,13 +5803,11 @@ h("button", {
   if (!canAct) return h("span", { style:{ fontSize: 14, opacity: 0.35, flexShrink: 0 } }, "🔒");
   const markFromBelum = (status) => {
     setStatus(name, status);
-    // Kosongkan teks cari (siap ketik nama berikutnya), fokus tetap di input biar keyboard tidak hilang
     setBelumAbsenSearch("");
     setTimeout(() => {
       try {
         if (belumSearchRef.current) {
           belumSearchRef.current.focus({ preventScroll: true });
-          // pastikan kursor di input kosong
           if (typeof belumSearchRef.current.setSelectionRange === "function") {
             belumSearchRef.current.setSelectionRange(0, 0);
           }
@@ -4640,10 +5816,10 @@ h("button", {
     }, 30);
   };
   return h("div", { style:{ display:"flex", gap:4, flexShrink:0 } }, [
-    h("button", { type: "button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("HADIR"), title: "Hadir", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(34,197,94,.4)", background:"#f0fdf4", cursor:"pointer", fontSize:14 } }, "✅"),
-    h("button", { type: "button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("IZIN"), title: "Izin", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(59,130,246,.4)", background:"#eff6ff", cursor:"pointer", fontSize:14 } }, "ℹ️"),
-    h("button", { type: "button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("SAKIT"), title: "Sakit", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(168,85,247,.4)", background:"#faf5ff", cursor:"pointer", fontSize:14 } }, "🆘"),
-    h("button", { type: "button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("ALFA"), title: "Alfa", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(239,68,68,.4)", background:"#fef2f2", cursor:"pointer", fontSize:14 } }, "❌")
+    h("button", { type:"button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("HADIR"), title: "Hadir", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(34,197,94,.4)", background:"#f0fdf4", cursor:"pointer", fontSize:14 } }, "✅"),
+    h("button", { type:"button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("IZIN"), title: "Izin", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(59,130,246,.4)", background:"#eff6ff", cursor:"pointer", fontSize:14 } }, "ℹ️"),
+    h("button", { type:"button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("SAKIT"), title: "Sakit", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(168,85,247,.4)", background:"#faf5ff", cursor:"pointer", fontSize:14 } }, "🆘"),
+    h("button", { type:"button", onMouseDown: e => e.preventDefault(), onClick: () => markFromBelum("ALFA"), title: "Alfa", style:{ width:30, height:30, borderRadius:8, border:"1px solid rgba(239,68,68,.4)", background:"#fef2f2", cursor:"pointer", fontSize:14 } }, "❌")
   ]);
 })()
                   ]);
@@ -4658,7 +5834,7 @@ h("button", {
   ])
 ]),
 
-    statusConfirm && h("div", { style: { position:"fixed", inset:0, zIndex:190, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+    statusConfirm && h("div", { style: { position:"fixed", inset:0, zIndex:225, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
       h("div", { onClick: () => setStatusConfirm(null), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
       h("div", { style: { position:"relative", width:"100%", maxWidth:360, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
         h("div", { style:{ fontSize:15, fontWeight:800, marginBottom:8 } }, "Ubah status?"),
@@ -4800,19 +5976,67 @@ h("button", {
       ])
     ]),
 
+
+
+    showSalinFormat2Menu && h("div", { style: { position:"fixed", inset:0, zIndex:200, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => setShowSalinFormat2Menu(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:400, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6 } }, "⎙ Salin Format 2"),
+        h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:18, lineHeight:1.45 } }, "Batch saat ini · " + batchLabel),
+        h("div", { style:{ display:"grid", gap:10 } }, [
+          h("button", { onClick: () => { setShowSalinFormat2Menu(false); handleCopy("2g"); }, style: { width:"100%", padding:"16px 18px", borderRadius:14, textAlign:"left", border: `2px solid ${theme.accent}`, background: "#fff", cursor:"pointer" } }, [
+            h("div", { style:{ fontWeight:800, fontSize:14, color: theme.accentDark || theme.accent } }, "👨👩 Ikhwan & Akhwat + Emoji"),
+            h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginTop:2 } }, "Pisah berdasarkan gender")
+          ]),
+          h("button", {
+            onClick: () => { setShowSalinFormat2Menu(false); handleCopy("2c"); },
+            disabled: !(customGroups || []).length,
+            style: { width:"100%", padding:"16px 18px", borderRadius:14, textAlign:"left", border: "1px solid #e2e8f0", background: (customGroups || []).length ? "#f8fafc" : "#f1f5f9", cursor: (customGroups || []).length ? "pointer" : "not-allowed", opacity: (customGroups || []).length ? 1 : 0.55 }
+          }, [
+            h("div", { style:{ fontWeight:800, fontSize:14, color: "#0f172a" } }, "🏷 Grup Custom + Emoji"),
+            h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginTop:2 } }, (customGroups || []).length ? ("Menurut label custom (" + customGroups.length + " grup)") : "Belum ada label custom di Pengaturan")
+          ]),
+          h("button", { onClick: () => { setShowSalinFormat2Menu(false); handleCopy("2o"); }, style: { width:"100%", padding:"16px 18px", borderRadius:14, textAlign:"left", border: "1px solid #e2e8f0", background: "#fff", cursor:"pointer" } }, [
+            h("div", { style:{ fontWeight:800, fontSize:14, color: "#0f172a" } }, "↕️ Urutan Tampilan + Emoji"),
+            h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginTop:2 } }, orderMode === "custom" ? "Pakai urutan custom yang diatur" : "Pakai urutan A–Z saat ini")
+          ])
+        ]),
+        h("button", { onClick: () => setShowSalinFormat2Menu(false), style: { marginTop:14, width:"100%", borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, color:"#3f3f46", cursor:"pointer" } }, "Batal")
+      ])
+    ]),
+
+    showSalinLocalMenu && h("div", { style: { position:"fixed", inset:0, zIndex:200, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => setShowSalinLocalMenu(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:400, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6 } }, "⎙ Salin Format 1"),
+        h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:18, lineHeight:1.45 } }, "Batch saat ini saja · " + batchLabel),
+        h("div", { style:{ display:"grid", gap:10 } }, [
+          h("button", { onClick: () => { setShowSalinLocalMenu(false); handleCopy("1"); }, style: { width:"100%", padding:"16px 18px", borderRadius:14, textAlign:"left", border: `2px solid ${theme.accent}`, background: "#fff", cursor:"pointer" } }, [
+            h("div", { style:{ fontWeight:800, fontSize:14, color: theme.accentDark || theme.accent } }, "📋 Per Kategori"),
+            h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginTop:2 } }, "Hadir / Sakit / Izin / Alfa dikelompokkan")
+          ]),
+          h("button", { onClick: () => { setShowSalinLocalMenu(false); handleCopy("az"); }, style: { width:"100%", padding:"16px 18px", borderRadius:14, textAlign:"left", border: "1px solid #e2e8f0", background: "#f8fafc", cursor:"pointer" } }, [
+            h("div", { style:{ fontWeight:800, fontSize:14, color: "#0f172a" } }, "🔤 A–Z + Emoji"),
+            h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginTop:2 } }, "Semua nama urut abjad + emoji status")
+          ])
+        ]),
+        h("button", { onClick: () => setShowSalinLocalMenu(false), style: { marginTop:14, width:"100%", borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, color:"#3f3f46", cursor:"pointer" } }, "Batal")
+      ])
+    ]),
+
     showSalinProMenu && h("div", { style: { position:"fixed", inset:0, zIndex:200, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
       h("div", { onClick: () => setShowSalinProMenu(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
       h("div", { style: { position:"relative", width:"100%", maxWidth:400, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
         h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6 } }, "⎙ Salin Pro — Format"),
-        h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:18, lineHeight:1.45 } }, "Rekap SEMUA batch sekaligus."),
+        h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:18, lineHeight:1.45 } }, "Rekap SEMUA batch sekaligus (semua program & sub)."),
         h("div", { style:{ display:"grid", gap:10 } }, [
           h("button", { onClick: () => doSalinPro("1"), style: { width:"100%", padding:"16px 18px", borderRadius:14, textAlign:"left", border: `2px solid ${theme.accent}`, background: "#fff", cursor:"pointer", display:"flex", flexDirection:"column", gap:4 } }, [
             h("span", { style:{ fontWeight:800, fontSize:14, color: theme.accentDark || theme.accent } }, "📋 Format 1 — Per Kategori"),
-            h("span", { style:{ fontSize:12, color:"#64748b", fontWeight:600 } }, "Hadir/Sakit/Izin/Alfa dikelompokkan")
+            h("span", { style:{ fontSize:12, color:"#64748b", fontWeight:600 } }, "Hadir/Sakit/Izin/Alfa dikelompokkan · semua batch")
           ]),
           h("button", { onClick: () => doSalinPro("2"), style: { width:"100%", padding:"16px 18px", borderRadius:14, textAlign:"left", border: "2px solid " + theme.accent, background: theme.accent, cursor:"pointer", display:"flex", flexDirection:"column", gap:4 } }, [
-            h("span", { style:{ fontWeight:800, fontSize:14, color:"#fff" } }, "📋 Format 2 — Per Siswa"),
-            h("span", { style:{ fontSize:12, color:"rgba(255,255,255,.85)", fontWeight:600 } }, "Nomor + nama + emoji status")
+            h("span", { style:{ fontWeight:800, fontSize:14, color:"#fff" } }, "📋 Format 2 — Per Siswa + Emoji"),
+            h("span", { style:{ fontSize:12, color:"rgba(255,255,255,.85)", fontWeight:600 } }, "Nomor + nama + emoji status · semua batch")
           ])
         ]),
         h("button", { onClick: () => setShowSalinProMenu(false), style: { marginTop:14, width:"100%", borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, color:"#3f3f46", cursor:"pointer" } }, "Batal")
@@ -4888,7 +6112,7 @@ h("button", {
           editRows.map((r, i) =>
             h("div", { key: i, style: { border: "1px solid #e2e8f0", borderRadius: 14, padding: 12, background: "#fafafa" } }, [
               h("div", { style:{ display:"flex", gap:8, alignItems:"center", marginBottom: r.status === "IZIN" ? 8 : 0 } }, [
-                h("input", { type: "date", value: r.date, onChange: e => updateEditRow(i, { date: e.target.value }), style: { flex: 1, height: 40, padding: "0 10px", borderRadius: 10, border: "1px solid #cbd5e1", fontSize: 13, fontWeight: 600, background: "#fff", outline: "none" } }),
+                h("input", { type: "date", value: r.date, onChange: e => updateEditRowDate(i, e.target.value), style: { flex: 1, height: 40, padding: "0 10px", borderRadius: 10, border: "1px solid #cbd5e1", fontSize: 13, fontWeight: 600, background: "#fff", outline: "none" } }),
                 h("select", { value: r.status, onChange: e => updateEditRow(i, { status: e.target.value }), style: { width: 118, height: 40, padding: "0 8px", borderRadius: 10, border: "1px solid #cbd5e1", fontSize: 12, fontWeight: 700, background: "#fff", outline: "none", cursor: "pointer" } }, [
                   h("option", { value: "" }, "— Kosong —"),
                   h("option", { value: "HADIR" }, "✅ Hadir"),
@@ -4898,7 +6122,31 @@ h("button", {
                 ]),
                 editRows.length > 1 && h("button", { onClick: () => removeEditRow(i), title: "Hapus baris", style: { width: 36, height: 40, flexShrink: 0, borderRadius: 10, border: "1px solid rgba(239,68,68,.25)", background: "#fff", color: "#dc2626", cursor: "pointer", fontSize: 14 } }, "🗑")
               ]),
-              r.status === "IZIN" && h("input", { type: "text", value: r.reason || "", onChange: e => updateEditRow(i, { reason: e.target.value }), placeholder: "Alasan izin...", style: { width: "100%", height: 38, padding: "0 12px", borderRadius: 10, border: "1px solid #cbd5e1", fontSize: 13, fontWeight: 600, background: "#fff", outline: "none" } })
+              r.status === "IZIN" && h("div", { style: { display: "grid", gap: 8 } }, [
+                h("div", { style: { display: "flex", flexWrap: "wrap", gap: 6 } },
+                  (izinOptions || []).map(opt => {
+                    const active = String(r.reason || "").trim() === opt;
+                    return h("button", {
+                      key: opt,
+                      type: "button",
+                      onClick: () => updateEditRow(i, { reason: opt }),
+                      style: {
+                        padding: "8px 12px", borderRadius: 10, fontSize: 12, fontWeight: 800, cursor: "pointer",
+                        border: active ? "none" : "1px solid rgba(59,130,246,.3)",
+                        background: active ? "#3b82f6" : "#eff6ff",
+                        color: active ? "#fff" : "#1e40af"
+                      }
+                    }, opt);
+                  })
+                ),
+                h("input", {
+                  type: "text",
+                  value: r.reason || "",
+                  onChange: e => updateEditRow(i, { reason: e.target.value }),
+                  placeholder: "Atau ketik alasan lain...",
+                  style: { width: "100%", height: 38, padding: "0 12px", borderRadius: 10, border: "1px solid #cbd5e1", fontSize: 13, fontWeight: 600, background: "#fff", outline: "none" }
+                })
+              ])
             ])
           )
         ),
@@ -4941,7 +6189,7 @@ h("button", {
           h("span", null, "🏷️ Program & Sub"),
           h("button", { onClick: draftAddProgram, style: { height: 32, padding: "0 12px", borderRadius: 10, border: "none", background: "#0f172a", color: "#fff", fontWeight: 800, fontSize: 12, cursor: "pointer" } }, "➕ Tambah Program")
         ]),
-        h("div", { style:{ fontSize: 11, color:"#94a3b8", marginBottom: 10, lineHeight: 1.5 } }, "♂♀ Gender · 📿 Event per sub (centang lalu Edit). Nama event di program."),
+        h("div", { style:{ fontSize: 11, color:"#94a3b8", marginBottom: 10, lineHeight: 1.5 } }, "♂♀ Gender · ⏰ Jam hadir · 📿 Event per sub (centang lalu Edit). Nama event di program."),
         h("div", { style:{ display:"flex", flexDirection: "column", gap: 12, marginBottom: 18 } },
           (configDraft.programs || []).map((p, pIdx) => {
             const th = THEME_PALETTE[pIdx % THEME_PALETTE.length];
@@ -4961,6 +6209,41 @@ h("button", {
                   placeholder: "Amaliyah / Event / …",
                   style: { flex: 1, height: 30, padding: "0 8px", borderRadius: 8, border: "1px solid #fde68a", background: "#fffbeb", fontSize: 12, fontWeight: 600, outline: "none" }
                 })
+              ]),
+              h("label", {
+                title: "Catat jam Hadir untuk program ini (berlaku jika tanpa sub, atau default)",
+                style: {
+                  display: "inline-flex", alignItems: "center", gap: 6, height: 30, padding: "0 10px", borderRadius: 8, marginBottom: 8,
+                  border: p.enableHadirTime ? "1px solid #86efac" : "1px solid #e2e8f0",
+                  background: p.enableHadirTime ? "#f0fdf4" : "#fff",
+                  fontSize: 11, fontWeight: 800, color: p.enableHadirTime ? "#166534" : "#94a3b8", cursor: "pointer"
+                }
+              }, [
+                h("input", {
+                  type: "checkbox",
+                  checked: !!p.enableHadirTime,
+                  onChange: () => setConfigDraft(prev => ({
+                    programs: (prev.programs || []).map(x => x.id === p.id ? { ...x, enableHadirTime: !x.enableHadirTime } : x)
+                  })),
+                  style: { width: 13, height: 13, accentColor: "#16a34a" }
+                }),
+                "⏰ Jam hadir (program / tanpa sub)"
+              ]),
+              p.enableHadirTime && h("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 8 } }, [
+                h("span", { style: { fontSize: 10, fontWeight: 800, color: "#64748b", flexShrink: 0 } }, "Batas telat:"),
+                h("input", {
+                  type: "time",
+                  value: p.lateAfter != null ? fmtSchedule(p.lateAfter) : "",
+                  onChange: e => {
+                    const v = e.target.value;
+                    const min = v ? parseTimeInput(v) : null;
+                    setConfigDraft(prev => ({
+                      programs: (prev.programs || []).map(x => x.id === p.id ? { ...x, lateAfter: min } : x)
+                    }));
+                  },
+                  style: { height: 30, padding: "0 8px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 12, fontWeight: 700, outline: "none" }
+                }),
+                h("span", { style: { fontSize: 10, color: "#94a3b8", fontWeight: 600 } }, "isi jam > ini = telat")
               ]),
               h("div", { style:{ fontSize: 11, fontWeight: 700, color: "#94a3b8", marginBottom: 6, letterSpacing: "0.04em" } }, "SUB (" + subCount + ")"),
               subCount === 0 && h("div", { style: { padding: "8px 12px", borderRadius: 8, background: "#f8fafc", fontSize: 11, color: "#94a3b8", fontWeight: 600, textAlign: "center", marginBottom: 8, border: "1px dashed #cbd5e1" } }, "Belum ada sub"),
@@ -4985,6 +6268,34 @@ h("button", {
                         h("input", { type: "checkbox", checked: !!s.trackGender, onChange: () => draftToggleSubTrackGender(p.id, s.id), style: { width: 12, height: 12, accentColor: "#2563eb" } }),
                         "♂♀"
                       ]),
+                      h("label", {
+                        title: "Catat jam saat Hadir di sub ini",
+                        style: {
+                          display: "inline-flex", alignItems: "center", gap: 3, height: 28, padding: "0 7px", borderRadius: 8,
+                          border: s.enableHadirTime ? "1px solid #86efac" : "1px solid #e2e8f0",
+                          background: s.enableHadirTime ? "#f0fdf4" : "#fff",
+                          fontSize: 10, fontWeight: 800, color: s.enableHadirTime ? "#166534" : "#94a3b8", cursor: "pointer", flexShrink: 0
+                        }
+                      }, [
+                        h("input", { type: "checkbox", checked: !!s.enableHadirTime, onChange: () => draftToggleSubEnableHadirTime(p.id, s.id), style: { width: 12, height: 12, accentColor: "#16a34a" } }),
+                        "⏰"
+                      ]),
+                      s.enableHadirTime && h("input", {
+                        type: "time",
+                        title: "Batas telat (jam setelah ini = telat)",
+                        value: s.lateAfter != null ? fmtSchedule(s.lateAfter) : "",
+                        onChange: e => {
+                          const v = e.target.value;
+                          const min = v ? parseTimeInput(v) : null;
+                          setConfigDraft(prev => ({
+                            programs: (prev.programs || []).map(pp => pp.id === p.id ? {
+                              ...pp,
+                              subs: (pp.subs || []).map(ss => String(ss.id) === String(s.id) ? { ...ss, lateAfter: min } : ss)
+                            } : pp)
+                          }));
+                        },
+                        style: { width: 92, height: 28, padding: "0 4px", borderRadius: 8, border: "1px solid #fde68a", background: "#fffbeb", fontSize: 11, fontWeight: 700, outline: "none" }
+                      }),
                       h("label", {
                         title: "Aktifkan agenda/event di sub ini",
                         style: {
@@ -5051,6 +6362,60 @@ h("button", {
             style: { height: 40, padding: "0 16px", borderRadius: 10, border: "none", background: "#3b82f6", color: "#fff", fontWeight: 700, fontSize: 12, cursor: "pointer" }
           }, "Tambah")
         ]),
+
+        h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:8, color:"#0f172a" } }, "🏷️ Label Custom (grup)"),
+        h("div", { style:{ fontSize:11, color:"#94a3b8", marginBottom:10, lineHeight:1.5, fontWeight:600 } }, "Mirip Ikhwan/Akhwat tapi bebas: lembaga, job, batch, dll. Minimal 0 (mati). Siswa bisa ditandai di kartu."),
+        h("div", { style:{ display:"flex", flexDirection:"column", gap:8, marginBottom:10 } },
+          (customGroupsDraft || []).map((g, i) =>
+            h("div", { key: g.id || i, style: { display:"flex", alignItems:"center", gap:6, flexWrap:"wrap" } }, [
+              h("input", { type:"text", value: g.emoji || "", onChange: e => setCustomGroupsDraft(prev => prev.map((x,j) => j===i ? { ...x, emoji: Array.from(e.target.value).slice(0,4).join("") } : x)), placeholder:"🏷", maxLength:4, style: { width:42, height:36, padding:"0 4px", borderRadius:8, border:"1px solid #cbd5e1", fontSize:14, textAlign:"center", outline:"none" } }),
+              h("input", { type:"text", value: g.label || "", onChange: e => setCustomGroupsDraft(prev => prev.map((x,j) => j===i ? { ...x, label: e.target.value } : x)), placeholder:"Nama grup", style: { flex:1, minWidth:100, height:36, padding:"0 10px", borderRadius:8, border:"1px solid #cbd5e1", fontSize:13, fontWeight:700, outline:"none" } }),
+              h("input", { type:"color", value: g.color || "#2563eb", onChange: e => setCustomGroupsDraft(prev => prev.map((x,j) => j===i ? { ...x, color: e.target.value } : x)), style: { width:36, height:36, border:"none", background:"transparent", cursor:"pointer", padding:0 } }),
+              h("button", { onClick: () => setCustomGroupsDraft(prev => prev.filter((_,j) => j!==i)), style: { width:32, height:32, borderRadius:8, border:"1px solid rgba(239,68,68,.25)", background:"#fff", color:"#dc2626", cursor:"pointer", fontSize:13 } }, "×")
+            ])
+          )
+        ),
+        h("button", {
+          onClick: () => {
+            const ids = new Set((customGroupsDraft || []).map(g => g.id));
+            let n = 1; while (ids.has("G"+n)) n++;
+            setCustomGroupsDraft(prev => [...(prev || []), { id: "G"+n, label: "Grup " + n, emoji: "🏷", color: GROUP_COLORS[(prev||[]).length % GROUP_COLORS.length] }]);
+          },
+          style: { height:36, padding:"0 14px", borderRadius:10, border:"1px dashed #a5b4fc", background:"#fff", color:"#4338ca", fontWeight:700, fontSize:12, cursor:"pointer", marginBottom:18 }
+        }, "+ Tambah Label"),
+
+        h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:8, color:"#0f172a" } }, "👁️ Visibilitas Mode Siswa"),
+        h("div", { style:{ fontSize:11, color:"#94a3b8", marginBottom:10, lineHeight:1.45, fontWeight:600 } }, "Atur tombol/fitur yang tampil untuk mode siswa. Admin tetap melihat semua."),
+        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginBottom:18 } },
+          [
+            ["showIzinMasal", "ℹ️ Izin Masal"],
+            ["showBelumAbsen", "👀 Belum Absen"],
+            ["showSortirGrup", "🏷 Sortir Grup"],
+            ["showStatusCards", "📊 Kartu status"],
+            ["showCariNama", "🔍 Cari Nama"],
+            ["showHistoryDots", "7H riwayat"],
+            ["canMarkStatus", "✅ Bisa absen"],
+            ["showSalinFormat", "⎙ Salin Format 1/2"]
+          ].map(([key, label]) =>
+            h("label", {
+              key,
+              style: {
+                display:"flex", alignItems:"center", gap:8, padding:"8px 10px", borderRadius:10,
+                border: (siswaUiDraft && siswaUiDraft[key]) ? "1px solid #86efac" : "1px solid #e2e8f0",
+                background: (siswaUiDraft && siswaUiDraft[key]) ? "#f0fdf4" : "#fff",
+                fontSize:12, fontWeight:700, color:"#0f172a", cursor:"pointer"
+              }
+            }, [
+              h("input", {
+                type: "checkbox",
+                checked: !!(siswaUiDraft && siswaUiDraft[key]),
+                onChange: () => setSiswaUiDraft(prev => ({ ...prev, [key]: !prev[key] })),
+                style: { width:14, height:14, accentColor:"#16a34a" }
+              }),
+              label
+            ])
+          )
+        ),
 
         h("div", { style:{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginBottom: 18 } }, [
           h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:8, color:"#0f172a" } }, "📦 Backup / Restore"),
@@ -5198,6 +6563,20 @@ h("button", {
       ])
     ]),
 
+    // Floating Cari Nama — selalu di atas layar
+    !showSearchModal && h("button", {
+      onClick: openSearch,
+      title: "Cari Nama",
+      style: {
+        position: "fixed", right: 16, bottom: 24, zIndex: 120,
+        height: 52, padding: "0 18px", borderRadius: 999,
+        border: "none", background: "#0f172a", color: "#fff",
+        fontWeight: 800, fontSize: 14, cursor: "pointer",
+        boxShadow: "0 10px 28px rgba(15,23,42,.35)",
+        display: "flex", alignItems: "center", gap: 8
+      }
+    }, ["🔍", " Cari Nama"]),
+
     showLiburConfirm && h("div", { style: { position:"fixed", inset:0, zIndex:200, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
       h("div", { onClick: () => setShowLiburConfirm(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
       h("div", { style: { position:"relative", width:"100%", maxWidth:380, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
@@ -5205,7 +6584,7 @@ h("button", {
         h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:18, lineHeight:1.5 } },
           isCurrentLibur
             ? "Libur dibatalkan. Status siswa tetap kosong — isi ulang jika perlu."
-            : ("Tanggal " + formatDateAbsensi(date) + " · " + batchLabel + " akan ditandai LIBUR.\n\n• Semua status siswa dibersihkan (abu-abu)\n• Keterangan dikunci (tidak bisa diubah)\n• Auto-ALFA dimatikan")
+            : ("Tanggal " + formatDateAbsensi(date) + " · " + batchLabel + " akan ditandai LIBUR. Semua status dibersihkan & dikunci. Auto-ALFA dimatikan.")
         ),
         h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
           h("button", { onClick: () => setShowLiburConfirm(false), style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Batal"),
@@ -5254,8 +6633,6 @@ h("button", {
             h("div", { key: i, style: { padding: "10px 14px", borderBottom: i < incompleteWarning.samples.length - 1 ? "1px solid #f1f5f9" : "none", fontSize: 13, fontWeight: 700, color: "#0f172a" } }, s)
           )
         ),
-        h("div", { style: { fontSize: 11, color: "#94a3b8", marginTop: 12, fontWeight: 600, lineHeight: 1.5 } },
-          "Gunakan Dashboard atau pilih tanggal lalu isi yang kosong. Auto-ALFA hanya berlaku untuk hari kemarin & hari ini setelah jam tutup."),
         h("button", { onClick: () => setShowIncompleteModal(false), style: { width: "100%", height: 44, marginTop: 16, borderRadius: 12, border: "none", background: "#0f172a", color: "#fff", fontWeight: 800, fontSize: 13, cursor: "pointer" } }, "Mengerti")
       ])
     ]),
@@ -5267,6 +6644,45 @@ h("button", {
         padding: "8px 12px", fontSize: 12, fontWeight: 800, letterSpacing: "0.04em"
       }
     }, "📴 HARI INI LIBUR — Auto-ALFA dimatikan untuk tanggal ini"),
+
+    showExportPicker && h("div", { style: { position:"fixed", inset:0, zIndex:220, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => setShowExportPicker(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:420, maxHeight:"85vh", overflowY:"auto", borderRadius:24, background:"#fff", padding:22, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
+        h("button", { onClick: () => setShowExportPicker(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", fontSize:14 } }, "✕"),
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:4, paddingRight:30 } }, "📥 Pilih Sub untuk Excel"),
+        h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginBottom:14, lineHeight:1.45 } }, "Centang 1 atau lebih sub/program. File tetap 2 sheet (Ringkas + Detail)."),
+        h("div", { style: { display:"flex", gap:8, marginBottom:12 } }, [
+          h("button", { onClick: () => selectAllExportKeys(true), style: { flex:1, height:36, borderRadius:10, border:"1px solid #e2e8f0", background:"#f8fafc", fontWeight:700, fontSize:12, cursor:"pointer" } }, "Pilih semua"),
+          h("button", { onClick: () => selectAllExportKeys(false), style: { flex:1, height:36, borderRadius:10, border:"1px solid #e2e8f0", background:"#fff", fontWeight:700, fontSize:12, cursor:"pointer" } }, "Kosongkan")
+        ]),
+        h("div", { style: { display:"grid", gap:6, marginBottom:16, maxHeight: "50vh", overflowY:"auto" } },
+          (allBatchEntries || []).map(ent => {
+            const on = !!exportSelectedKeys[ent.key];
+            return h("label", {
+              key: ent.key,
+              style: {
+                display:"flex", alignItems:"center", gap:10, padding:"10px 12px", borderRadius:12, cursor:"pointer",
+                border: on ? "1px solid #a78bfa" : "1px solid #e2e8f0",
+                background: on ? "#f5f3ff" : "#fff"
+              }
+            }, [
+              h("input", { type:"checkbox", checked: on, onChange: () => toggleExportKey(ent.key), style: { width:16, height:16, accentColor:"#7c3aed" } }),
+              h("div", { style: { flex:1, minWidth:0 } }, [
+                h("div", { style: { fontSize:13, fontWeight:800, color:"#0f172a" } }, ent.label || ent.key),
+                h("div", { style: { fontSize:10, color:"#94a3b8", fontWeight:600 } }, ent.key)
+              ])
+            ]);
+          })
+        ),
+        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
+          h("button", { onClick: () => setShowExportPicker(false), style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Batal"),
+          h("button", {
+            onClick: runExportSelected,
+            style: { borderRadius:999, background:"#7c3aed", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:800, cursor:"pointer" }
+          }, "Unduh (" + Object.keys(exportSelectedKeys).filter(k => exportSelectedKeys[k]).length + ")")
+        ])
+      ])
+    ]),
 
     h(Toast, { msg: toastMsg, visible: toastVisible })
   ]);
