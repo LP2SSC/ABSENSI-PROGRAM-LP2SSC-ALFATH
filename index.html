@@ -4905,8 +4905,15 @@ if (selectedKeys.length === 1) {
                         const dayMap = historyMap[ds] || {};
                         let s = dayMap[name];
                         if (ds === dateStr) s = attendance[name] || s || null;
-                        const lateDot = ds === dateStr && s === "HADIR" && !!hadirLate[name];
-                        return h("span", { key: ds, className: "history-dot", title: ds + (s ? (" · " + s + (lateDot ? " telat" : "")) : " · -"), style: { background: isCurrentLibur && ds === dateStr ? "#94a3b8" : dotColor(s, lateDot) } });
+                        const dayLibur = !!(liburMap && (liburMap[ds] === true || liburMap[ds] === "true" || liburMap[ds] === 1));
+                        if (dayLibur) s = "LIBUR";
+                        const lateDot = !dayLibur && ds === dateStr && s === "HADIR" && !!hadirLate[name];
+                        return h("span", {
+                          key: ds,
+                          className: "history-dot",
+                          title: ds + (dayLibur ? " · Libur" : (s ? (" · " + s + (lateDot ? " telat" : "")) : " · -")),
+                          style: { background: dayLibur ? "#94a3b8" : dotColor(s, lateDot) }
+                        });
                       })
                     ]),
                     monthPct && h("span", {
