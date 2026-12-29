@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ABSENSI PROGRAM — LP2SSC</title>
+<title>ABSENSI MULTI-KEGIATAN — LP2SSC</title>
 <style>
 * ,:after,:before{box-sizing:border-box;border:0 solid #e5e7eb;margin:0;padding:0}
 html,body,#root{min-height:100%;height:100%}
@@ -64,7 +64,7 @@ const THEME_PALETTE = [
 const DEFAULT_IZIN_OPTIONS = ["Pulang","Masak","Jaga Gurfah"];
 const DEFAULT_WHATSAPP = "6285896639315";
 const ALL_DAYS = [1, 2, 3, 4, 5, 6, 0]; // fallback default semua hari
-const DEFAULT_SISWA_UI = {
+const DEFAULT_ANGGOTA_UI = {
   showIzinMasal: true,
   showBelumAbsen: true,
   showSortirGrup: true,
@@ -73,7 +73,10 @@ const DEFAULT_SISWA_UI = {
   showHistoryDots: true,
   canMarkStatus: true,
   showSalinFormat: true,
-  sortMarkedBottom: true
+  sortMarkedBottom: true,
+  showAjukanNama: true,
+  showAjukanStatus: true,
+  showInisialAZ: true
 };
 
 const DEFAULT_GENERAL = {
@@ -83,7 +86,8 @@ const DEFAULT_GENERAL = {
   footer: "TEMPLATE",
   waNumber: DEFAULT_WHATSAPP,
   eventLabel: "Amaliyah",
-  enableHadirTime: false
+  enableHadirTime: false,
+  enableSakitReason: false
 };
 const HARI_OPTIONS = [
   { value: 1, label: "Senin" },
@@ -330,6 +334,23 @@ function isTimePastClose(now, open, close) {
   if (open === close) return false;
   if (open < close) return now >= close;
   return now >= close && now < open;
+}
+/** Jadwal lintas tengah malam (mis. 23:00–00:30): open > close */
+function isOvernightSchedule(open, close) {
+  return open != null && close != null && open !== close && open > close;
+}
+/**
+ * Tanggal sesi absensi (bukan selalu "hari kalender").
+ * Contoh: buka 23:00 tutup 00:30 → jam 00:15 masih sesi kemarin.
+ */
+function getSessionDateFromSchedule(open, close, baseDate) {
+  const d = baseDate ? new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate()) : wibToday();
+  if (!isOvernightSchedule(open, close)) return d;
+  const w = getWibParts();
+  const now = w.hour * 60 + w.minute;
+  // Setelah tengah malam dan sebelum jam tutup = masih sesi hari sebelumnya
+  if (now < close) return new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1);
+  return d;
 }
 function resolveScheduleForBatch(batchKey, subSchedules, autoOpenMin, autoResetMin, autoResetEnabled, dayOfWeek) {
   const s = subSchedules && subSchedules[batchKey];
@@ -586,6 +607,9 @@ function liburPath(batchKey) { return `${basePath()}/batch_${batchKey}/libur`; }
 function roomLiburPath() { return `${basePath()}/meta/libur_dates`; }
 function groupsPath(batchKey) { return `${basePath()}/batch_${batchKey}/groups`; }
 function nameRequestsPath() { return `${basePath()}/name_requests`; }
+function statusRequestsPath() { return `${basePath()}/status_requests`; }
+function kegiatanAccessPath() { return `${basePath()}/meta/kegiatan_access`; }
+function autoStatusPath(batchKey) { return `${basePath()}/batch_${batchKey}/auto_status`; }
 function loadGroupsLocal(batchKey) {
   try {
     const raw = localStorage.getItem("absensi_v2_groups_" + batchKey);
@@ -632,7 +656,8 @@ function loadGeneralLocal(roomCode) {
         footer: String(v.footer || DEFAULT_GENERAL.footer),
         waNumber: String(v.waNumber || DEFAULT_GENERAL.waNumber),
         eventLabel: String(v.eventLabel != null ? v.eventLabel : DEFAULT_GENERAL.eventLabel),
-        enableHadirTime: v.enableHadirTime === true || v.enableHadirTime === "true" || v.enableHadirTime === 1
+        enableHadirTime: v.enableHadirTime === true || v.enableHadirTime === "true" || v.enableHadirTime === 1,
+        enableSakitReason: v.enableSakitReason === true || v.enableSakitReason === "true" || v.enableSakitReason === 1
       };
     }
   } catch {}
@@ -669,7 +694,7 @@ function Toast({ msg, visible }) {
   ]);
 }
 
-/* ===================== JOIN SCREEN (Siswa + Admin Hub) ===================== */
+/* ===================== JOIN SCREEN (Anggota + Admin Hub) ===================== */
 function JoinRoom({ onJoin, onAdminHub }) {
   const [tab, setTab] = useState("siswa");
   const [code, setCode] = useState("");
@@ -724,9 +749,9 @@ function JoinRoom({ onJoin, onAdminHub }) {
     } catch {}
   };
 
-  const handleJoinAsSiswa = async (directCode) => {
+  const handleJoinAsAnggota = async (directCode) => {
     const c = (typeof directCode === "string" ? directCode : code).trim().toUpperCase();
-    if (!c) return setError("Kode kelas tidak boleh kosong");
+    if (!c) return setError("Kode kegiatan tidak boleh kosong");
     if (!/^[A-Z0-9_-]{2,24}$/.test(c)) return setError("Format kode: huruf/angka/_/- (2-24)");
     setError(""); setLoading(true);
     try {
@@ -739,12 +764,77 @@ function JoinRoom({ onJoin, onAdminHub }) {
     setLoading(false);
   };
 
-  const handleAdminHub = () => {
+  // Admin room: kode kegiatan + sandi admin room itu → mode admin penuh di room tsb
+  const handleJoinAsAdminRoom = async () => {
+    const c = String(code || "").trim().toUpperCase();
     const pwd = String(adminPwd || "").trim();
-    if (!pwd) return setError("Password admin wajib diisi");
-    if (pwd !== RESET_PASSWORD) return setError("Password admin salah");
-    setError("");
-    onAdminHub();
+    if (!c) return setError("Isi kode kegiatan dulu");
+    if (!pwd) return setError("Sandi admin room wajib diisi");
+    if (!/^[A-Z0-9_-]{2,24}$/.test(c)) return setError("Format kode: huruf/angka/_/- (2-24)");
+    setError(""); setLoading(true);
+    try {
+      const infoSnap = await db.ref(roomInfoPath(c)).once("value");
+      const info = infoSnap.val();
+      if (!info) { setLoading(false); return setError(`Kegiatan "${c}" tidak ditemukan.`); }
+      const pwdSnap = await db.ref(`${FB_ROOT}/rooms/${c}/meta/admin_password`).once("value");
+      let roomPwd = pwdSnap.val();
+      roomPwd = roomPwd && String(roomPwd).trim() ? String(roomPwd).trim() : "";
+      // Sandi room (opsional). Kalau belum diset, boleh pakai sandi super hanya untuk masuk room ini juga.
+      if (!roomPwd) {
+        setLoading(false);
+        return setError("Room ini belum punya sandi admin. Minta pemilik set dulu di Kelola Kegiatan.");
+      }
+      if (pwd !== roomPwd) {
+        setLoading(false);
+        return setError("Sandi admin room salah");
+      }
+      saveHistory(c, info.name || c);
+      onJoin(c, info.name || c, "admin");
+    } catch (err) {
+      setError("Gagal cek kegiatan. Cek koneksi.");
+    }
+    setLoading(false);
+  };
+
+  // Satu kolom: sandi super → panel hub; sandi admin room → langsung room tsb
+  const handleAdminHub = async () => {
+    const pwd = String(adminPwd || "").trim();
+    if (!pwd) return setError("Sandi wajib diisi");
+    // 1) Super admin
+    if (pwd === RESET_PASSWORD) {
+      setError("");
+      onAdminHub();
+      return;
+    }
+    // 2) Cari room yang sandi admin-nya cocok (tanpa isi kode kegiatan)
+    setError(""); setLoading(true);
+    try {
+      const snap = await db.ref(`${FB_ROOT}/rooms`).once("value");
+      const val = snap.val() || {};
+      const hits = [];
+      Object.keys(val).forEach(code => {
+        const meta = (val[code] && val[code].meta) || {};
+        const roomPwd = meta.admin_password != null ? String(meta.admin_password).trim() : "";
+        if (roomPwd && roomPwd === pwd) {
+          const info = val[code].info || {};
+          hits.push({ code, name: info.name || code });
+        }
+      });
+      if (!hits.length) {
+        setLoading(false);
+        return setError("Sandi tidak cocok (bukan super admin / admin room)");
+      }
+      if (hits.length > 1) {
+        // Ambil yang pertama; jarang sandi sama
+        console.warn("Multiple rooms share admin password", hits.map(h => h.code));
+      }
+      const hit = hits[0];
+      saveHistory(hit.code, hit.name);
+      onJoin(hit.code, hit.name, "admin");
+    } catch (e) {
+      setError("Gagal cek sandi. Cek koneksi.");
+    }
+    setLoading(false);
   };
 
   const cardStyle = { width: "100%", maxWidth: 500, borderRadius: 28, background: "#fff", boxShadow: "0 20px 60px -12px rgba(0,0,0,.35)", padding: 28, animation: "scaleIn .3s ease" };
@@ -758,7 +848,7 @@ function JoinRoom({ onJoin, onAdminHub }) {
       h("div", { style: { textAlign: "center", marginBottom: 20 } }, [
         h("div", { style: { width: 64, height: 64, borderRadius: 20, background: tab === "admin" ? "#0f172a" : "#0891b2", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 900, fontSize: 28, margin: "0 auto 12px" } }, tab === "admin" ? "🔒" : "📚"),
         h("div", { style: { fontSize: 22, fontWeight: 900, letterSpacing: "-0.02em" } }, "ABSENSI KEGIATAN"),
-        h("div", { style: { fontSize: 12, fontWeight: 600, color: "#94a3b8", marginTop: 6, letterSpacing: "0.08em" } }, tab === "admin" ? "MODE ADMIN — TEMPLATE UMUM" : "MASUK DENGAN KODE KELAS")
+        h("div", { style: { fontSize: 12, fontWeight: 600, color: "#94a3b8", marginTop: 6, letterSpacing: "0.08em" } }, tab === "admin" ? "SUPER ADMIN & ADMIN ROOM" : "MASUK DENGAN KODE KEGIATAN")
       ]),
 
       h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 20, padding: 4, borderRadius: 14, background: "#f1f5f9" } }, [
@@ -766,7 +856,7 @@ function JoinRoom({ onJoin, onAdminHub }) {
           type: "button",
           onClick: () => { setTab("siswa"); setError(""); },
           style: { height: 40, borderRadius: 10, border: "none", fontWeight: 800, fontSize: 13, cursor: "pointer", background: tab === "siswa" ? "#fff" : "transparent", color: tab === "siswa" ? "#0f172a" : "#64748b", boxShadow: tab === "siswa" ? "0 1px 3px rgba(0,0,0,.08)" : "none" }
-        }, "👤 Siswa"),
+        }, "👤 Anggota"),
         h("button", {
           type: "button",
           onClick: () => { setTab("admin"); setError(""); },
@@ -776,9 +866,9 @@ function JoinRoom({ onJoin, onAdminHub }) {
 
       tab === "siswa" && h("div", null, [
         h("div", { style: { fontSize: 12, fontWeight: 700, color: "#94a3b8", marginBottom: 8, letterSpacing: "0.06em" } }, "KODE KELAS"),
-        h("input", { type: "text", value: code, onChange: e => { setCode(e.target.value.toUpperCase()); setError(""); }, onKeyDown: e => { if (e.key === "Enter") handleJoinAsSiswa(); }, placeholder: "MISAL: JEPANG", autoFocus: true, style: inputStyle }),
-        h("div", { style: { fontSize: 11, color: "#94a3b8", marginTop: 10, textAlign: "center", fontWeight: 600, lineHeight: 1.5 } }, "💡 Dapatkan kode kelas dari guru/pengajar kamu"),
-        h("button", { onClick: handleJoinAsSiswa, disabled: loading, style: { ...btnPrimary, marginTop: 18, background: "#0891b2" } }, loading ? "Memuat..." : "Masuk Kelas →"),
+        h("input", { type: "text", value: code, onChange: e => { setCode(e.target.value.toUpperCase()); setError(""); }, onKeyDown: e => { if (e.key === "Enter") handleJoinAsAnggota(); }, placeholder: "MISAL: JEPANG", autoFocus: true, style: inputStyle }),
+        h("div", { style: { fontSize: 11, color: "#94a3b8", marginTop: 10, textAlign: "center", fontWeight: 600, lineHeight: 1.5 } }, "💡 Dapatkan kode kegiatan dari guru/pengajar kamu"),
+        h("button", { onClick: handleJoinAsAnggota, disabled: loading, style: { ...btnPrimary, marginTop: 18, background: "#0891b2" } }, loading ? "Memuat..." : "Masuk Kelas →"),
 
         historyChecking && h("div", { style: { marginTop: 16, textAlign: "center", fontSize: 11, color: "#94a3b8", fontWeight: 600 } }, "Memeriksa kelas tersimpan…"),
         !historyChecking && history.length > 0 && h("div", { style: { marginTop: 22, paddingTop: 16, borderTop: "1px solid #f1f5f9" } }, [
@@ -786,7 +876,7 @@ function JoinRoom({ onJoin, onAdminHub }) {
           ...history.map(r =>
             h("button", {
               key: r.code,
-              onClick: () => handleJoinAsSiswa(r.code),
+              onClick: () => handleJoinAsAnggota(r.code),
               style: { width: "100%", display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", borderRadius: 12, border: "1px solid #e2e8f0", background: "#fff", cursor: "pointer", marginBottom: 6, textAlign: "left" }
             }, [
               h("span", { style: { width: 32, height: 32, borderRadius: 8, background: "#cffafe", color: "#0891b2", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 900, fontSize: 10, flexShrink: 0 } }, r.code.slice(0, 4)),
@@ -801,18 +891,19 @@ function JoinRoom({ onJoin, onAdminHub }) {
       ]),
 
       tab === "admin" && h("div", null, [
-        h("div", { style: { fontSize: 12, fontWeight: 700, color: "#94a3b8", marginBottom: 8, letterSpacing: "0.06em" } }, "PASSWORD ADMIN UTAMA"),
+        h("div", { style: { fontSize: 12, fontWeight: 700, color: "#94a3b8", marginBottom: 8, letterSpacing: "0.06em" } }, "SANDI ADMIN"),
         h("input", {
           type: "password", value: adminPwd,
           onChange: e => { setAdminPwd(e.target.value); setError(""); },
           onKeyDown: e => { if (e.key === "Enter") handleAdminHub(); },
-          placeholder: "Password admin…",
+          placeholder: "Masukkan sandi admin…",
           autoFocus: true,
           style: { ...inputStyle, textTransform: "none", letterSpacing: "0.05em", fontSize: 15 }
         }),
         h("div", { style: { fontSize: 11, color: "#94a3b8", marginTop: 10, textAlign: "center", fontWeight: 600, lineHeight: 1.5 } },
-          "Masuk ke panel umum: buat kelas, import/export, kelola semua kelas — tanpa masuk kelas spesifik."),
-        h("button", { onClick: handleAdminHub, disabled: loading, style: { ...btnPrimary, marginTop: 18, background: "#0f172a" } }, "Masuk Panel Admin →")
+          "Sandi super → panel semua kegiatan. Sandi admin room → langsung masuk room itu (tanpa kode)."),
+        h("button", { onClick: handleAdminHub, disabled: loading, style: { ...btnPrimary, marginTop: 18, background: "#0f172a" } },
+          loading ? "Cek…" : "Masuk Admin →")
       ]),
 
       error && h("div", { style: { marginTop: 14, padding: "12px 14px", borderRadius: 12, background: "#fef2f2", border: "1px solid #fecaca", color: "#991b1b", fontSize: 13, fontWeight: 700, textAlign: "center" } }, "⚠️ " + error),
@@ -827,12 +918,22 @@ function AbsensiApp() {
   const [roomCode, setRoomCode] = useState("");
   const [roomName, setRoomName] = useState("");
   const [roomAdminPassword, setRoomAdminPassword] = useState(RESET_PASSWORD);
+  const [subAdminPasswords, setSubAdminPasswords] = useState({}); // legacy batchKey -> password
+  const [kegiatanAccess, setKegiatanAccess] = useState([]); // [{ code, batchKey, label }]
+  const [adminScope, setAdminScope] = useState(null); // "all" | batchKey | null
+  const [absenStartDate, setAbsenStartDate] = useState(""); // YYYY-MM-DD mulai hitung absen
+  const [autoStatusMap, setAutoStatusMap] = useState({}); // name -> { status, reason, enabled }
+  const [accessDraftCode, setAccessDraftCode] = useState("");
+  const [accessDraftBatch, setAccessDraftBatch] = useState("");
   const [showJoinScreen, setShowJoinScreen] = useState(true);
   const [showAdminHub, setShowAdminHub] = useState(false);
   const [hubRooms, setHubRooms] = useState([]);
   const [hubLoading, setHubLoading] = useState(false);
   const [hubCreateCode, setHubCreateCode] = useState("");
   const [hubCreateName, setHubCreateName] = useState("");
+  const [hubCreatePwd, setHubCreatePwd] = useState("");
+  const [hubRoomPwdEdit, setHubRoomPwdEdit] = useState({}); // code -> draft password
+
   const [hubBusy, setHubBusy] = useState(false);
   const [hubDeleteTarget, setHubDeleteTarget] = useState(null);
   const [hubImportPreview, setHubImportPreview] = useState(null);
@@ -898,20 +999,35 @@ function AbsensiApp() {
   const [showBelumAbsen, setShowBelumAbsen] = useState(false);
   const [belumAbsenSearch, setBelumAbsenSearch] = useState("");
   const [justMarked, setJustMarked] = useState({}); // name -> timestamp anti double-tap
-  const [nameRequests, setNameRequests] = useState([]); // [{ id, name, at, status }]
+  const [nameRequests, setNameRequests] = useState([]); // [{ id, name, at, status, ... }]
   const [showNameRequest, setShowNameRequest] = useState(false);
   const [nameRequestInput, setNameRequestInput] = useState("");
+  const [nameRequestBatch, setNameRequestBatch] = useState("");
+  const [nameRequestGender, setNameRequestGender] = useState("");
+  const [nameRequestGroup, setNameRequestGroup] = useState("");
   const [nameRequestBusy, setNameRequestBusy] = useState(false);
   const [showNameRequestAdmin, setShowNameRequestAdmin] = useState(false);
   const [approveTargetBatch, setApproveTargetBatch] = useState("");
   const [approveSelected, setApproveSelected] = useState({}); // id -> true
+  // Ajukan status (koreksi 1 hari sebelumnya, hanya yang ALFA)
+  const [statusRequests, setStatusRequests] = useState([]);
+  const [showStatusRequest, setShowStatusRequest] = useState(false);
+  const [statusReqName, setStatusReqName] = useState("");
+  const [statusReqStatus, setStatusReqStatus] = useState("HADIR");
+  const [statusReqReason, setStatusReqReason] = useState("");
+  const [statusReqBusy, setStatusReqBusy] = useState(false);
+  const [showStatusRequestAdmin, setShowStatusRequestAdmin] = useState(false);
+  const [statusApproveSelected, setStatusApproveSelected] = useState({});
+  const [azJumpLetter, setAzJumpLetter] = useState("");
+  const [searchConfirmInactive, setSearchConfirmInactive] = useState(null); // { name, batchKey, label }
+  const [showFabMenu, setShowFabMenu] = useState(false); // default tertutup
   const [showGroupAbsen, setShowGroupAbsen] = useState(false);
   const [groupAbsenSearch, setGroupAbsenSearch] = useState("");
   const [groupAbsenFilter, setGroupAbsenFilter] = useState("all"); // all | groupId | none
   const [copyTemplate, setCopyTemplate] = useState(() => loadCopyTemplateLocal(batchKey));
   const [showCopyTemplate, setShowCopyTemplate] = useState(false);
-  const [siswaUi, setSiswaUi] = useState(() => ({ ...DEFAULT_SISWA_UI }));
-  const [siswaUiDraft, setSiswaUiDraft] = useState(() => ({ ...DEFAULT_SISWA_UI }));
+  const [siswaUi, setAnggotaUi] = useState(() => ({ ...DEFAULT_ANGGOTA_UI }));
+  const [siswaUiDraft, setAnggotaUiDraft] = useState(() => ({ ...DEFAULT_ANGGOTA_UI }));
   const [copyTplDraft, setCopyTplDraft] = useState({ header: "", totals: "", footer: "" });
   const skipCopyTplSave = useRef(true);
 const [statusListModal, setStatusListModal] = useState(null);
@@ -935,6 +1051,7 @@ const [salinRekapYear, setSalinRekapYear] = useState(() => new Date().getFullYea
   const [showRoomManage, setShowRoomManage] = useState(false);
   const [roomNameDraft, setRoomNameDraft] = useState("");
   const [roomCodeDraft, setRoomCodeDraft] = useState("");
+  const [roomPwdDraft, setRoomPwdDraft] = useState("");
   const [roomManageBusy, setRoomManageBusy] = useState(false);
   const [deleteRoomStep, setDeleteRoomStep] = useState(0);
   const [deleteRoomTyped, setDeleteRoomTyped] = useState("");
@@ -975,6 +1092,7 @@ const [studentsLoadedTick, setStudentsLoadedTick] = useState(0);
   const [statusConfirm, setStatusConfirm] = useState(null);
   const adminPwdRef = useRef(null);
   const isAdmin = appMode === "admin";
+  const isFullAdmin = isAdmin && adminScope === "all";
   const [toastMsg, setToastMsg] = useState("");
   const [toastVisible, setToastVisible] = useState(false);
   const [newName, setNewName] = useState("");
@@ -1059,6 +1177,77 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
     () => resolveScheduleForBatch(batchKey, subSchedules, autoOpenMin, autoResetMin, autoResetEnabled, date.getDay()),
     [batchKey, subSchedules, autoOpenMin, autoResetMin, autoResetEnabled, date]
   );
+
+  // Jadwal "live" untuk sesi absen sekarang (dukung ngaji malam lintas tengah malam)
+  const liveSchedule = useMemo(() => {
+    const today = wibToday();
+    const yest = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+    const schedToday = resolveScheduleForBatch(batchKey, subSchedules, autoOpenMin, autoResetMin, autoResetEnabled, today.getDay());
+    const schedYest = resolveScheduleForBatch(batchKey, subSchedules, autoOpenMin, autoResetMin, autoResetEnabled, yest.getDay());
+    const w = getWibParts();
+    const now = w.hour * 60 + w.minute;
+    // Jika jadwal kemarin overnight dan sekarang masih sebelum jam tutup → pakai sesi kemarin
+    if (schedYest.enabled && isOvernightSchedule(schedYest.open, schedYest.close) && now < schedYest.close) {
+      return { ...schedYest, sessionFrom: "yesterday" };
+    }
+    // Jika jadwal hari ini overnight dan sudah lewat jam buka
+    if (schedToday.enabled && isOvernightSchedule(schedToday.open, schedToday.close) && now >= schedToday.open) {
+      return { ...schedToday, sessionFrom: "today" };
+    }
+    return { ...schedToday, sessionFrom: "today" };
+  }, [batchKey, subSchedules, autoOpenMin, autoResetMin, autoResetEnabled]);
+
+  const sessionDateStr = useMemo(() => {
+    const today = wibToday();
+    if (liveSchedule.sessionFrom === "yesterday") {
+      const y = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+      return toInputDate(y);
+    }
+    return toInputDate(today);
+  }, [liveSchedule]);
+
+  // Auto-status harian (mis. Izin Mekah) — terapkan saat data absen hari ini siap
+  useEffect(() => {
+    if (!validSub || loadingFb || !students.length) return;
+    // libur hari ini → skip (baca liburMap langsung, jangan pakai isCurrentLibur di sini)
+    if (liburMap && dateStr && liburMap[dateStr]) return;
+    const entries = Object.keys(autoStatusMap || {});
+    if (!entries.length) return;
+    let changed = false;
+    const nextAtt = { ...attendance };
+    const nextIzin = { ...izinReasons };
+    entries.forEach(rawName => {
+      const cfg = autoStatusMap[rawName];
+      if (!cfg || !cfg.enabled) return;
+      const name = students.find(s => s === rawName || toFbKey(s) === rawName || s.toUpperCase() === String(rawName).toUpperCase());
+      if (!name) return;
+      const st = normalizeStatus(cfg.status);
+      if (!st) return;
+      if (normalizeStatus(nextAtt[name])) return;
+      nextAtt[name] = st;
+      nextIzin[name] = (st === "IZIN" || st === "SAKIT") ? String(cfg.reason || "") : "";
+      changed = true;
+      markDirty(name);
+    });
+    if (changed) {
+      setAttendance(nextAtt);
+      setIzinReasons(nextIzin);
+    }
+  }, [validSub, loadingFb, students, dateStr, autoStatusMap, liburMap]);
+
+  // Admin kegiatan: kunci di batch-nya
+  useEffect(() => {
+    if (!isAdmin || !adminScope || adminScope === "all") return;
+    if (batchKey !== adminScope) setBatchKey(adminScope);
+  }, [isAdmin, adminScope, batchKey]);
+
+  // Anggota: kunci tanggal ke tanggal sesi (ngaji malam dll.)
+  useEffect(() => {
+    if (isAdmin || !sessionDateStr) return;
+    if (toInputDate(date) === sessionDateStr) return;
+    const [yy, mm, dd] = sessionDateStr.split("-").map(Number);
+    setDate(new Date(yy, mm - 1, dd));
+  }, [isAdmin, sessionDateStr]);
 
   /* NEW: hari aktif per sub */
   const currentSubDays = useMemo(() => {
@@ -1203,9 +1392,35 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
     if (!roomCode) { setRoomName(""); setRoomAdminPassword(RESET_PASSWORD); return; }
     const infoRef = db.ref(roomInfoPath(roomCode));
     const pwdRef = db.ref(metaPath("admin_password"));
+    const subPwdRef = db.ref(metaPath("sub_admin_passwords"));
+    const accessRef = db.ref(metaPath("kegiatan_access"));
+    const startRef = db.ref(metaPath("absen_start_date"));
     const onInfo = infoRef.on("value", snap => { const v = snap.val(); setRoomName(v && v.name ? String(v.name) : roomCode); });
     const onPwd = pwdRef.on("value", snap => { const v = snap.val(); setRoomAdminPassword(v && String(v).trim() ? String(v).trim() : RESET_PASSWORD); });
-    return () => { infoRef.off("value", onInfo); pwdRef.off("value", onPwd); };
+    const onSubPwd = subPwdRef.on("value", snap => {
+      const v = snap.val();
+      setSubAdminPasswords(v && typeof v === "object" ? v : {});
+    });
+    const onAccess = accessRef.on("value", snap => {
+      const v = snap.val();
+      let list = [];
+      if (Array.isArray(v)) list = v;
+      else if (v && typeof v === "object") list = Object.keys(v).map(k => v[k]);
+      list = list.filter(x => x && String(x.code || "").trim() && x.batchKey).map(x => ({
+        code: String(x.code).trim().toUpperCase(),
+        batchKey: String(x.batchKey),
+        label: String(x.label || "")
+      }));
+      setKegiatanAccess(list);
+    });
+    const onStart = startRef.on("value", snap => {
+      const v = snap.val();
+      setAbsenStartDate(v && String(v).trim() ? String(v).trim().slice(0, 10) : "");
+    });
+    return () => {
+      infoRef.off("value", onInfo); pwdRef.off("value", onPwd); subPwdRef.off("value", onSubPwd);
+      accessRef.off("value", onAccess); startRef.off("value", onStart);
+    };
   }, [roomCode]);
 
   useEffect(() => {
@@ -1227,7 +1442,8 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
           kegiatanIcon: String(v.kegiatanIcon || DEFAULT_GENERAL.kegiatanIcon), footer: String(v.footer || DEFAULT_GENERAL.footer),
           waNumber: String(v.waNumber || DEFAULT_GENERAL.waNumber),
           eventLabel: String(v.eventLabel != null ? v.eventLabel : DEFAULT_GENERAL.eventLabel),
-          enableHadirTime: v.enableHadirTime === true || v.enableHadirTime === "true" || v.enableHadirTime === 1
+          enableHadirTime: v.enableHadirTime === true || v.enableHadirTime === "true" || v.enableHadirTime === 1,
+          enableSakitReason: v.enableSakitReason === true || v.enableSakitReason === "true" || v.enableSakitReason === 1
         };
         setGeneralSettings(merged); saveGeneralLocal(roomCode, merged);
       }
@@ -1238,15 +1454,15 @@ const [bulkIzinSearch, setBulkIzinSearch] = useState("");
     });
     const onSU = rsu.on("value", snap => {
       const v = snap.val();
-      const merged = { ...DEFAULT_SISWA_UI };
+      const merged = { ...DEFAULT_ANGGOTA_UI };
       if (v && typeof v === "object") {
-        Object.keys(DEFAULT_SISWA_UI).forEach(k => {
+        Object.keys(DEFAULT_ANGGOTA_UI).forEach(k => {
           if (v[k] === false || v[k] === "false" || v[k] === 0) merged[k] = false;
           else if (v[k] === true || v[k] === "true" || v[k] === 1) merged[k] = true;
         });
       }
-      setSiswaUi(merged);
-      setSiswaUiDraft(merged);
+      setAnggotaUi(merged);
+      setAnggotaUiDraft(merged);
     });
     const onCG = rcg.on("value", snap => {
       const v = snap.val();
@@ -1384,6 +1600,8 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({}); setHadirTimes({});
   useEffect(() => {
   if (!roomCode || !scheduleReady) return;
   const fillAlfaForDate = async (targetDateStr, forcePastClose, freshOpen, freshClose, freshEnabled, freshSubSchedules, liburGlobal) => {
+    // Jangan auto-ALFA sebelum tanggal mulai absen
+    if (absenStartDate && targetDateStr < absenStartDate) return { totalFilled: 0, touchedCurrent: false };
     let totalFilled = 0;
     let touchedCurrent = false;
     const [yyT, mmT, ddT] = targetDateStr.split("-").map(Number);
@@ -1569,7 +1787,7 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({}); setHadirTimes({});
   };
 
   /* ===================== BACKUP / EXPORT / IMPORT ===================== */
-  const BACKUP_META_KEYS = ["program_config","general_settings","izin_options","admin_password","auto_open_hour","auto_reset_hour","auto_reset_enabled","sub_schedules","custom_groups","siswa_ui"];
+  const BACKUP_META_KEYS = ["program_config","general_settings","izin_options","admin_password","sub_admin_passwords","kegiatan_access","absen_start_date","auto_open_hour","auto_reset_hour","auto_reset_enabled","sub_schedules","custom_groups","siswa_ui"];
 
   const buildRoomExport = async (code) => {
     const roomSnap = await db.ref(`${FB_ROOT}/rooms/${code}`).once("value");
@@ -1749,11 +1967,13 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({}); setHadirTimes({});
   };
 
   const openSettings = () => {
+    if (!isAdmin) return toast("⚠️ Hanya admin");
+    setRoomPwdDraft(roomAdminPassword && roomAdminPassword !== RESET_PASSWORD ? roomAdminPassword : "");
     setConfigDraft(normalizeProgramConfig(JSON.parse(JSON.stringify(programConfig))));
     setGeneralDraft({ ...generalSettings });
     setIzinDraft([...izinOptions]);
     setCustomGroupsDraft((customGroups || []).map(g => ({ ...g })));
-    setSiswaUiDraft({ ...DEFAULT_SISWA_UI, ...(siswaUi || {}) });
+    setAnggotaUiDraft({ ...DEFAULT_ANGGOTA_UI, ...(siswaUi || {}) });
     setNewIzinDraft("");
     setShowSettings(true);
   };
@@ -1867,6 +2087,7 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({}); setHadirTimes({});
   };
 
   const saveSettings = async () => {
+    if (!isFullAdmin) return toast("⚠️ Admin kegiatan: hanya bisa ubah tanggal mulai absen (tombol Simpan di atas). Pengaturan kelas = admin penuh.");
     try {
       const clean = { programs: [] };
       for (const p of (configDraft.programs || [])) {
@@ -1913,10 +2134,10 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({}); setHadirTimes({});
       await db.ref(metaPath("custom_groups")).set(cleanGroups);
       setCustomGroups(cleanGroups);
       saveCustomGroupsLocal(roomCode, cleanGroups);
-      const cleanSiswa = { ...DEFAULT_SISWA_UI, ...(siswaUiDraft || {}) };
-      Object.keys(DEFAULT_SISWA_UI).forEach(k => { cleanSiswa[k] = !!(siswaUiDraft && siswaUiDraft[k]); });
-      await db.ref(metaPath("siswa_ui")).set(cleanSiswa);
-      setSiswaUi(cleanSiswa);
+      const cleanAnggota = { ...DEFAULT_ANGGOTA_UI, ...(siswaUiDraft || {}) };
+      Object.keys(DEFAULT_ANGGOTA_UI).forEach(k => { cleanAnggota[k] = !!(siswaUiDraft && siswaUiDraft[k]); });
+      await db.ref(metaPath("siswa_ui")).set(cleanAnggota);
+      setAnggotaUi(cleanAnggota);
       const snapshot = JSON.parse(JSON.stringify(clean));
       setProgramConfig(snapshot); setGeneralSettings(cleanGeneral); setIzinOptions(cleanIzin);
       saveConfigLocal(roomCode, snapshot); saveGeneralLocal(roomCode, cleanGeneral); saveIzinOptionsLocal(roomCode, cleanIzin);
@@ -1937,7 +2158,10 @@ setDate(wibToday()); setAttendance({}); setIzinReasons({}); setHadirTimes({});
     const ref = db.ref(studentsPath(batchKey));
     const gRef = db.ref(gendersPath(batchKey));
     const grRef = db.ref(groupsPath(batchKey));
-    Promise.all([ref.once("value"), gRef.once("value"), grRef.once("value")]).then(([snap, gSnap, grSnap]) => {
+    const asRef = db.ref(autoStatusPath(batchKey));
+    Promise.all([ref.once("value"), gRef.once("value"), grRef.once("value"), asRef.once("value")]).then(([snap, gSnap, grSnap, asSnap]) => {
+      const asVal = asSnap.val() || {};
+      setAutoStatusMap(asVal && typeof asVal === "object" ? asVal : {});
       const val = snap.val();
       if (Array.isArray(val) && val.length) {
         const sorted = val.map(s => String(s).trim()).filter(Boolean).sort((a,b) => a.localeCompare(b,"id"));
@@ -1998,10 +2222,37 @@ useEffect(() => { allBatchEntriesRef.current = allBatchEntries; }, [allBatchEntr
           name: String(it.name || "").trim().toUpperCase(),
           at: it.at || 0,
           status: it.status || "pending",
-          note: it.note || ""
+          note: it.note || "",
+          targetBatch: it.targetBatch || "",
+          gender: it.gender || "",
+          group: it.group || ""
         };
       }).filter(x => x.name).sort((a,b) => (b.at || 0) - (a.at || 0));
       setNameRequests(list);
+    });
+    return () => ref.off("value", onVal);
+  }, [roomCode]);
+
+  // Status requests (ajukan koreksi status) — realtime
+  useEffect(() => {
+    if (!roomCode) { setStatusRequests([]); return; }
+    const ref = db.ref(statusRequestsPath());
+    const onVal = ref.on("value", snap => {
+      const val = snap.val() || {};
+      const list = Object.keys(val).map(id => {
+        const it = val[id] || {};
+        return {
+          id,
+          name: String(it.name || "").trim().toUpperCase(),
+          batchKey: it.batchKey || "",
+          date: it.date || "",
+          status: it.status || "pending", // request workflow status
+          wantStatus: it.wantStatus || "HADIR",
+          reason: it.reason || "",
+          at: it.at || 0
+        };
+      }).filter(x => x.name).sort((a,b) => (b.at || 0) - (a.at || 0));
+      setStatusRequests(list);
     });
     return () => ref.off("value", onVal);
   }, [roomCode]);
@@ -2016,8 +2267,13 @@ useEffect(() => { allBatchEntriesRef.current = allBatchEntries; }, [allBatchEntr
     (async () => {
       try {
         const today = wibToday();
-        const start = dateOffsetStr(today, -30);
+        let start = dateOffsetStr(today, -30);
         const end = dateOffsetStr(today, -1);
+        // Hormati tanggal mulai absen (jangan hitung sebelum sistem dipakai)
+        if (absenStartDate && absenStartDate > start) start = absenStartDate;
+        if (absenStartDate && absenStartDate > end) {
+          return; // belum mulai absen
+        }
         const dates = eachDateStr(start, end);
         let incompleteCount = 0;
         const sampleDates = [];
@@ -2062,7 +2318,7 @@ useEffect(() => { allBatchEntriesRef.current = allBatchEntries; }, [allBatchEntr
       } catch (e) {}
     })();
     return () => { cancelled = true; };
-  }, [isAdmin, roomCode, scheduleReady, allBatchEntries, programConfig]);
+  }, [isAdmin, roomCode, scheduleReady, allBatchEntries, programConfig, absenStartDate]);
 
 useEffect(() => {
     if (!validSub) { setAttendance({}); setIzinReasons({}); setHadirTimes({}); setLoadingFb(false); return; }
@@ -2319,7 +2575,7 @@ useEffect(() => {
       const key = toFbKey(name);
       const st = normalizeStatus(attendance[name]);
       if (st) {
-        const obj = { status: st, reason: st === "IZIN" ? (izinReasons[name] || "") : "" };
+        const obj = { status: st, reason: (st === "IZIN" || st === "SAKIT") ? (izinReasons[name] || "") : "" };
         if (st === "HADIR" && hadirTimes[name]) {
           obj.time = hadirTimes[name];
           if (hadirLate[name]) obj.late = true;
@@ -2485,26 +2741,37 @@ const belumAbsenFiltered = useMemo(() => {
     setGroupAbsenSearch("");
   };
 
-  const openIzinPopup = (name) => { setIzinCustomTemp(""); setIzinPopup(name); };
-  const applyIzinReason = (name, reason) => {
+  const openIzinPopup = (name, mode) => {
+    setIzinCustomTemp("");
+    setIzinPopup({ name, mode: mode === "SAKIT" ? "SAKIT" : "IZIN" });
+  };
+  const applyIzinReason = (name, reason, mode) => {
     const r = (reason || "").trim();
-    if (!r) return toast("⚠️ Pilih atau isi alasan izin");
+    const st = mode === "SAKIT" ? "SAKIT" : "IZIN";
+    if (!r) return toast("⚠️ Pilih atau isi alasan " + (st === "SAKIT" ? "sakit" : "izin"));
     pushHistory(); markDirty(name);
-    setAttendance(prev => ({ ...prev, [name]: "IZIN" }));
+    setAttendance(prev => ({ ...prev, [name]: st }));
     setIzinReasons(prev => ({ ...prev, [name]: r }));
     setIzinPopup(null); setIzinCustomTemp(""); setChangeReasonConfirm(null);
     markJustSaved(name);
     if (showBelumAbsen || showGroupAbsen) clearModalSearch();
-    toast(`✅ ${name} — Izin (${r})`);
+    toast(`✅ ${name} — ` + (st === "SAKIT" ? "Sakit" : "Izin") + ` (${r})`);
   };
 
   const isStudentAbsenOpen = () => {
     if (isCurrentLibur) return false;
-    if (!isDateActiveForCurrentSub()) return false;
-    if (!currentSchedule.enabled) return true;
+    // Untuk overnight: cek hari aktif pada tanggal sesi (bukan selalu kalender hari ini)
+    if (liveSchedule.sessionFrom === "yesterday") {
+      const y = wibToday();
+      const yd = new Date(y.getFullYear(), y.getMonth(), y.getDate() - 1);
+      if (!isDateActiveForCurrentSub(yd)) return false;
+    } else if (!isDateActiveForCurrentSub()) {
+      return false;
+    }
+    if (!liveSchedule.enabled) return true;
     const wib = getWibParts();
     const now = wib.hour * 60 + wib.minute;
-    return isTimeWithin(now, currentSchedule.open, currentSchedule.close);
+    return isTimeWithin(now, liveSchedule.open, liveSchedule.close);
   };
   const isPastCloseTime = () => {
     if (!currentSchedule.enabled) return true;
@@ -2513,6 +2780,93 @@ const belumAbsenFiltered = useMemo(() => {
     return isTimePastClose(now, currentSchedule.open, currentSchedule.close);
   };
   const schedText = fmtSchedule(currentSchedule.open) + "–" + fmtSchedule(currentSchedule.close) + " WIB" + (currentSchedule.perSub ? " (jadwal sub ini)" : "");
+
+  const toggleAutoStatus = async (name, enable, status, reason) => {
+    if (!isAdmin) return toast("⚠️ Hanya admin");
+    const key = name;
+    const next = { ...(autoStatusMap || {}) };
+    if (!enable) {
+      if (next[key]) {
+        next[key] = { ...next[key], enabled: false };
+      }
+    } else {
+      next[key] = {
+        status: normalizeStatus(status) || "IZIN",
+        reason: String(reason || "").trim(),
+        enabled: true
+      };
+    }
+    setAutoStatusMap(next);
+    try {
+      await db.ref(autoStatusPath(batchKey)).set(next);
+      toast(enable ? ("✅ Auto " + (next[key].status) + " aktif: " + name) : ("✅ Auto status dimatikan: " + name));
+    } catch { toast("⚠️ Gagal simpan auto status"); }
+  };
+
+  const saveKegiatanAccess = async (list) => {
+    if (!isFullAdmin) return toast("⚠️ Hanya admin penuh");
+    const clean = (list || []).filter(x => x && String(x.code || "").trim() && x.batchKey).map(x => ({
+      code: String(x.code).trim().toUpperCase(),
+      batchKey: String(x.batchKey),
+      label: String(x.label || "")
+    }));
+    setKegiatanAccess(clean);
+    try {
+      await db.ref(metaPath("kegiatan_access")).set(clean);
+      toast("✅ Kode akses kegiatan disimpan");
+    } catch { toast("⚠️ Gagal simpan kode akses"); }
+  };
+
+  const tryAdminLogin = (pwdRaw) => {
+    const pwd = String(pwdRaw || "").trim();
+    if (!pwd) { setAdminAuthError("Password wajib diisi"); return false; }
+    const pwdUp = pwd.toUpperCase();
+    // 1) Admin penuh (sandi lembaga / kegiatan utama)
+    if (pwd === String(roomAdminPassword || "").trim()) {
+      setAdminScope("all");
+      setAppMode("admin");
+      setShowAdminAuth(false);
+      setAdminPassword("");
+      setAdminAuthError("");
+      toast("✅ Mode Admin PENUH aktif");
+      return true;
+    }
+    // 2) Kode akses 1 kegiatan (panel admin) — langsung ke kegiatan itu
+    const accessHit = (kegiatanAccess || []).find(a => String(a.code || "").toUpperCase() === pwdUp);
+    if (accessHit && accessHit.batchKey) {
+      const target = accessHit.batchKey;
+      setAdminScope(target);
+      setAppMode("admin");
+      setShowAdminAuth(false);
+      setAdminPassword("");
+      setAdminAuthError("");
+      if (target !== batchKey) switchBatch(target);
+      const lab = (allBatchEntries || []).find(e => e.key === target);
+      toast("✅ Admin kegiatan: " + (accessHit.label || (lab && lab.label) || target));
+      return true;
+    }
+    // 3) Legacy: sandi per-batch lama
+    const map = subAdminPasswords || {};
+    const matched = Object.keys(map).filter(k => {
+      const p = String(map[k] || "").trim();
+      return p && (p === pwd || p.toUpperCase() === pwdUp);
+    });
+    if (matched.length) {
+      const target = matched[0];
+      setAdminScope(target);
+      setAppMode("admin");
+      setShowAdminAuth(false);
+      setAdminPassword("");
+      setAdminAuthError("");
+      if (target !== batchKey) switchBatch(target);
+      const lab = (allBatchEntries || []).find(e => e.key === target);
+      toast("✅ Admin kegiatan: " + ((lab && lab.label) || target));
+      return true;
+    }
+    setAdminAuthError("Password / kode akses salah");
+    toast("⚠️ Password / kode akses salah");
+    return false;
+  };
 
   const isSortMarkedBottom = () => !(siswaUi && siswaUi.sortMarkedBottom === false);
 
@@ -2531,10 +2885,10 @@ const belumAbsenFiltered = useMemo(() => {
 
   const setStatus = (name, st) => {
     if (isCurrentLibur) return toast("📴 Hari ini LIBUR — keterangan dikunci (batalkan libur dulu)");
-    if (!isAdmin && siswaUi && siswaUi.canMarkStatus === false) return toast("⚠️ Mode siswa: absen dinonaktifkan admin");
+    if (!isAdmin && siswaUi && siswaUi.canMarkStatus === false) return toast("⚠️ Mode anggota: absen dinonaktifkan admin");
     if (!isAdmin) {
       const todayStr = wibTodayStr();
-      if (toInputDate(date) !== todayStr) return toast("⚠️ Siswa hanya bisa absen hari ini");
+      if (toInputDate(date) !== sessionDateStr) return toast("⚠️ Anggota hanya bisa absen di tanggal sesi (" + sessionDateStr + ")");
       if (!isDateActiveForCurrentSub()) return toast("📴 Hari ini sub ini tidak aktif (libur)");
       if (!isStudentAbsenOpen()) return toast("⚠️ Absen ditutup. Buka " + schedText);
     }
@@ -2552,7 +2906,8 @@ const belumAbsenFiltered = useMemo(() => {
     applyStatusChange(name, st);
   };
   const applyStatusChange = (name, st) => {
-    if (st === "IZIN") return openIzinPopup(name);
+    if (st === "IZIN") return openIzinPopup(name, "IZIN");
+    if (st === "SAKIT" && generalSettings && generalSettings.enableSakitReason) return openIzinPopup(name, "SAKIT");
     if (st === "HADIR" && (() => {
       const p = (programConfig.programs || []).find(x => x.id === program);
       if (!p) return false;
@@ -2714,7 +3069,7 @@ const belumAbsenFiltered = useMemo(() => {
 const openBulkIzin = () => {
   if (!isAdmin) {
     const todayStr = wibTodayStr();
-    if (toInputDate(date) !== todayStr) return toast("⚠️ Siswa hanya bisa absen hari ini");
+    if (toInputDate(date) !== todayStr) return toast("⚠️ Anggota hanya bisa absen hari ini");
     if (!isDateActiveForCurrentSub()) return toast("📴 Hari ini sub ini tidak aktif (libur)");
     if (!isStudentAbsenOpen()) return toast("⚠️ Absen ditutup. Buka " + schedText);
   }
@@ -3127,24 +3482,42 @@ const applyBulkIzin = () => {
   );
 
   const submitNameRequest = async () => {
-    if (isAdmin) return toast("⚠️ Fitur ini untuk siswa");
+    if (isAdmin) return toast("⚠️ Fitur ini untuk anggota");
     if (!roomCode) return;
     const nm = String(nameRequestInput || "").trim().toUpperCase();
     if (!nm || nm.length < 3) return toast("⚠️ Nama minimal 3 huruf");
     if (!/^[A-Z0-9 .'\-]+$/i.test(nm)) return toast("⚠️ Nama mengandung karakter tidak valid");
-    // sudah ada di batch aktif?
-    if (students.some(s => s.toLowerCase() === nm.toLowerCase())) {
-      return toast("✅ Nama sudah ada di daftar sub ini");
-    }
-    // sudah pernah ajukan pending?
-    if (pendingNameRequests.some(r => r.name.toLowerCase() === nm.toLowerCase())) {
-      return toast("⏳ Nama ini sudah diajukan, menunggu admin");
+    const targetBk = nameRequestBatch || batchKey || "";
+    if (!targetBk) return toast("⚠️ Pilih program/sub tujuan");
+    // sudah ada di batch tujuan?
+    try {
+      const snap = await db.ref(studentsPath(targetBk)).once("value");
+      let list = [];
+      const raw = snap.val();
+      if (Array.isArray(raw)) list = raw.map(n => String(n).trim());
+      else if (raw && typeof raw === "object") list = Object.keys(raw).map(k => String(raw[k]).trim());
+      if (list.some(s => s.toLowerCase() === nm.toLowerCase())) {
+        return toast("✅ Nama sudah ada di sub tersebut");
+      }
+    } catch {}
+    if (pendingNameRequests.some(r => r.name.toLowerCase() === nm.toLowerCase() && (r.targetBatch || "") === targetBk)) {
+      return toast("⏳ Nama ini sudah diajukan untuk sub itu, menunggu admin");
     }
     setNameRequestBusy(true);
     try {
       const ref = db.ref(nameRequestsPath()).push();
-      await ref.set({ name: nm, at: Date.now(), status: "pending", note: "" });
+      await ref.set({
+        name: nm,
+        at: Date.now(),
+        status: "pending",
+        note: "",
+        targetBatch: targetBk,
+        gender: nameRequestGender || "",
+        group: nameRequestGroup || ""
+      });
       setNameRequestInput("");
+      setNameRequestGender("");
+      setNameRequestGroup("");
       setShowNameRequest(false);
       toast("✅ Nama diajukan — tunggu admin menambahkan");
     } catch {
@@ -3165,42 +3538,177 @@ const applyBulkIzin = () => {
     if (!isAdmin) return;
     const ids = Object.keys(approveSelected).filter(k => approveSelected[k]);
     if (!ids.length) return toast("⚠️ Pilih minimal 1 nama");
-    const target = approveTargetBatch || batchKey;
-    if (!target) return toast("⚠️ Pilih program/sub tujuan");
     setNameRequestBusy(true);
     try {
-      // load current students of target
-      const snap = await db.ref(studentsPath(target)).once("value");
-      let list = [];
-      const raw = snap.val();
-      if (Array.isArray(raw)) list = raw.map(n => String(n).trim()).filter(Boolean);
-      else if (raw && typeof raw === "object") list = Object.keys(raw).map(k => String(raw[k]).trim()).filter(Boolean);
-
       const toAdd = [];
+      // group by target batch
+      const byBatch = {};
       for (const id of ids) {
         const req = nameRequests.find(r => r.id === id);
         if (!req || !req.name) continue;
-        if (!list.some(s => s.toLowerCase() === req.name.toLowerCase())) {
-          list.push(req.name);
-          toAdd.push(req.name);
-        }
-        await db.ref(nameRequestsPath() + "/" + id).update({
-          status: "approved",
-          resolvedAt: Date.now(),
-          targetBatch: target
-        });
+        const target = req.targetBatch || approveTargetBatch || batchKey;
+        if (!target) continue;
+        if (!byBatch[target]) byBatch[target] = [];
+        byBatch[target].push(req);
       }
-      list = list.sort((a,b) => a.localeCompare(b, "id"));
-      await db.ref(studentsPath(target)).set(list);
-      if (target === batchKey) setStudents(list);
+      for (const target of Object.keys(byBatch)) {
+        const snap = await db.ref(studentsPath(target)).once("value");
+        let list = [];
+        const raw = snap.val();
+        if (Array.isArray(raw)) list = raw.map(n => String(n).trim()).filter(Boolean);
+        else if (raw && typeof raw === "object") list = Object.keys(raw).map(k => String(raw[k]).trim()).filter(Boolean);
+        let gMap = {};
+        try {
+          const gSnap = await db.ref(gendersPath(target)).once("value");
+          gMap = gSnap.val() || {};
+        } catch {}
+        let grMap = {};
+        try {
+          const grSnap = await db.ref(groupsPath(target)).once("value");
+          grMap = grSnap.val() || {};
+        } catch {}
+        for (const req of byBatch[target]) {
+          if (!list.some(s => s.toLowerCase() === req.name.toLowerCase())) {
+            list.push(req.name);
+            toAdd.push(req.name);
+          }
+          if (req.gender === "L" || req.gender === "P") gMap[req.name] = req.gender;
+          if (req.group) grMap[req.name] = req.group;
+          await db.ref(nameRequestsPath() + "/" + req.id).update({
+            status: "approved",
+            resolvedAt: Date.now(),
+            targetBatch: target
+          });
+        }
+        list = list.sort((a,b) => a.localeCompare(b, "id"));
+        await db.ref(studentsPath(target)).set(list);
+        await db.ref(gendersPath(target)).set(gMap);
+        await db.ref(groupsPath(target)).set(grMap);
+        if (target === batchKey) {
+          setStudents(list);
+          setGenders(gMap);
+          setStudentGroups(grMap);
+        }
+      }
       setApproveSelected({});
-      toast(toAdd.length ? ("✅ Ditambahkan: " + toAdd.join(", ")) : "✅ Diproses (nama mungkin sudah ada)");
+      toast(toAdd.length ? ("✅ Ditambahkan: " + toAdd.join(", ")) : "✅ Diproses");
       if (!pendingNameRequests.filter(r => !ids.includes(r.id)).length) setShowNameRequestAdmin(false);
     } catch (e) {
       console.error(e);
       toast("⚠️ Gagal menyetujui pengajuan");
     }
     setNameRequestBusy(false);
+  };
+
+  const pendingStatusRequests = useMemo(
+    () => (statusRequests || []).filter(r => r.status === "pending"),
+    [statusRequests]
+  );
+
+  const yesterdayStr = useMemo(() => {
+    const t = wibToday();
+    return toInputDate(new Date(t.getFullYear(), t.getMonth(), t.getDate() - 1));
+  }, []);
+
+  const alfaNamesForStatusReq = useMemo(() => {
+    // hanya nama di batch aktif yang statusnya ALFA di attendance kemarin — load async in modal; fallback: current attendance if viewing yesterday
+    if (toInputDate(date) === yesterdayStr) {
+      return students.filter(n => normalizeStatus(attendance[n]) === "ALFA");
+    }
+    return students.slice(); // akan difilter saat buka modal via load
+  }, [students, attendance, date, yesterdayStr]);
+
+  const [statusReqAlfaList, setStatusReqAlfaList] = useState([]);
+
+  const openStatusRequestModal = async () => {
+    if (!roomCode || !batchKey) return toast("⚠️ Pilih sub dulu");
+    setStatusReqBusy(true);
+    try {
+      const snap = await db.ref(attendancePath(batchKey, yesterdayStr)).once("value");
+      const val = snap.val() || {};
+      const alfa = [];
+      students.forEach(n => {
+        const item = val[toFbKey(n)] !== undefined ? val[toFbKey(n)] : val[n];
+        let st = null;
+        if (item && typeof item === "object") st = normalizeStatus(item.status);
+        else if (typeof item === "string") st = normalizeStatus(item);
+        if (st === "ALFA") alfa.push(n);
+      });
+      setStatusReqAlfaList(alfa);
+      setStatusReqName(alfa[0] || "");
+      setStatusReqStatus("HADIR");
+      setStatusReqReason("");
+      setShowStatusRequest(true);
+      if (!alfa.length) toast("ℹ️ Tidak ada nama berstatus ALFA kemarin di sub ini");
+    } catch {
+      toast("⚠️ Gagal memuat data alfa kemarin");
+    }
+    setStatusReqBusy(false);
+  };
+
+  const submitStatusRequest = async () => {
+    if (isAdmin) return toast("⚠️ Fitur ini untuk anggota");
+    if (!roomCode || !batchKey) return;
+    const nm = String(statusReqName || "").trim().toUpperCase();
+    if (!nm) return toast("⚠️ Pilih nama");
+    if (!statusReqAlfaList.includes(nm) && !statusReqAlfaList.some(x => x.toUpperCase() === nm)) {
+      return toast("⚠️ Hanya nama yang ALFA kemarin yang bisa diajukan");
+    }
+    const want = normalizeStatus(statusReqStatus) || "HADIR";
+    if (want === "IZIN" && !String(statusReqReason || "").trim()) return toast("⚠️ Isi alasan izin");
+    if (pendingStatusRequests.some(r => r.name === nm && r.batchKey === batchKey && r.date === yesterdayStr)) {
+      return toast("⏳ Pengajuan status untuk nama ini sudah ada");
+    }
+    setStatusReqBusy(true);
+    try {
+      const ref = db.ref(statusRequestsPath()).push();
+      await ref.set({
+        name: nm,
+        batchKey,
+        date: yesterdayStr,
+        wantStatus: want,
+        reason: want === "IZIN" ? String(statusReqReason || "").trim() : "",
+        at: Date.now(),
+        status: "pending"
+      });
+      setShowStatusRequest(false);
+      toast("✅ Pengajuan status dikirim — tunggu admin");
+    } catch {
+      toast("⚠️ Gagal mengirim");
+    }
+    setStatusReqBusy(false);
+  };
+
+  const rejectStatusRequest = async (id) => {
+    if (!isAdmin || !id) return;
+    try {
+      await db.ref(statusRequestsPath() + "/" + id).update({ status: "rejected", resolvedAt: Date.now() });
+      toast("Pengajuan status ditolak");
+    } catch { toast("⚠️ Gagal"); }
+  };
+
+  const approveStatusRequests = async () => {
+    if (!isAdmin) return;
+    const ids = Object.keys(statusApproveSelected).filter(k => statusApproveSelected[k]);
+    if (!ids.length) return toast("⚠️ Pilih minimal 1 pengajuan");
+    setStatusReqBusy(true);
+    try {
+      for (const id of ids) {
+        const req = statusRequests.find(r => r.id === id);
+        if (!req || req.status !== "pending") continue;
+        const st = normalizeStatus(req.wantStatus) || "HADIR";
+        const obj = { status: st, reason: st === "IZIN" ? (req.reason || "") : "" };
+        await db.ref(attendancePath(req.batchKey, req.date) + "/" + toFbKey(req.name)).set(obj);
+        await db.ref(statusRequestsPath() + "/" + id).update({ status: "approved", resolvedAt: Date.now() });
+      }
+      setStatusApproveSelected({});
+      toast("✅ Status disetujui & diterapkan");
+      if (!pendingStatusRequests.filter(r => !ids.includes(r.id)).length) setShowStatusRequestAdmin(false);
+    } catch (e) {
+      console.error(e);
+      toast("⚠️ Gagal menyetujui status");
+    }
+    setStatusReqBusy(false);
   };
 
 const addMember = () => {
@@ -3481,16 +3989,33 @@ const addMember = () => {
     return () => clearTimeout(t);
   }, [pendingScrollTo, loadingFb, batchKey, students]);
 
-  const switchBatch = (k) => { if (k === batchKey) return; setShowManage(false); setShowAddForm(false); setBatchKey(k); };
+  const switchBatch = (k) => {
+    if (k === batchKey) return;
+    if (isAdmin && adminScope && adminScope !== "all" && k !== adminScope) {
+      return toast("⚠️ Admin kegiatan hanya boleh di sub ini");
+    }
+    setShowManage(false); setShowAddForm(false); setBatchKey(k);
+  };
   const switchProgram = (pId) => {
     if (pId === program) return;
+    if (isAdmin && adminScope && adminScope !== "all") {
+      const allowedP = programOfBatch(adminScope);
+      if (pId !== allowedP) return toast("⚠️ Admin kegiatan hanya boleh di program/sub-nya");
+    }
     setShowManage(false); setShowAddForm(false);
     const p = programConfig.programs.find(x => x.id === pId);
     const subs = (p && p.subs) || [];
     if (subs.length) setBatchKey(makeBatchKey(pId, subs[0].id));
     else setBatchKey(makeBatchKey(pId, "_none"));
   };
-  const switchSub = (sId) => { if (sId === sub) return; setShowManage(false); setShowAddForm(false); setBatchKey(makeBatchKey(program, sId)); };
+  const switchSub = (sId) => {
+    if (sId === sub) return;
+    const next = makeBatchKey(program, sId);
+    if (isAdmin && adminScope && adminScope !== "all" && next !== adminScope) {
+      return toast("⚠️ Admin kegiatan hanya boleh di sub ini");
+    }
+    setShowManage(false); setShowAddForm(false); setBatchKey(next);
+  };
 
   const openDashboard = async (forceBatchKey) => {
     const targetBatchKey = forceBatchKey || dashBatchKey || batchKey;
@@ -3978,7 +4503,7 @@ if (selectedKeys.length === 1) {
   };
 
   const openExportPicker = () => {
-    if (!isAdmin) return toast("⚠️ Hanya admin");
+    if (!isFullAdmin) return toast("⚠️ Hanya admin penuh");
     // default: centang sub dashboard yang aktif
     const init = {};
     const cur = dashBatchKey || batchKey;
@@ -4019,7 +4544,7 @@ if (selectedKeys.length === 1) {
   };
 
   const exportAllProgramsXlsxRapi = async () => {
-    if (!isAdmin) return toast("⚠️ Hanya admin");
+    if (!isFullAdmin) return toast("⚠️ Hanya admin penuh");
     if (!allBatchKeys.length) return toast("⚠️ Belum ada batch");
     if (typeof ExcelJS === "undefined") return toast("⚠️ ExcelJS belum termuat, coba refresh");
     setDashboardLoading(true); toast("⏳ Menyusun rekap semua sub…");
@@ -4038,6 +4563,7 @@ if (selectedKeys.length === 1) {
     if (typeof ExcelJS === "undefined") return toast("⚠️ ExcelJS belum termuat, coba refresh");
     const k = dashBatchKey || batchKey;
     if (!k) return toast("⚠️ Pilih program/sub dulu");
+    if (adminScope && adminScope !== "all" && k !== adminScope) return toast("⚠️ Admin kegiatan hanya ekspor sub sendiri");
     setDashboardLoading(true); toast("⏳ Menyusun rekap sub terpilih…");
     try {
       await buildExcelWorkbook([k]);
@@ -4087,13 +4613,24 @@ if (selectedKeys.length === 1) {
   };
 
   const openRoomManage = () => {
-    if (!isAdmin) return;
+    if (!isFullAdmin) return toast("⚠️ Hanya admin penuh");
     setRoomNameDraft(roomName || roomCode);
     setRoomCodeDraft(roomCode);
+    setRoomPwdDraft(roomAdminPassword && roomAdminPassword !== RESET_PASSWORD ? roomAdminPassword : (roomAdminPassword || ""));
     setDeleteRoomStep(0);
     setDeleteRoomTyped("");
     setDeleteRoomMode("all");
     setShowRoomManage(true);
+  };
+  const saveRoomAdminPassword = async () => {
+    if (!isFullAdmin || !roomCode) return;
+    const pwd = String(roomPwdDraft || "").trim();
+    if (!pwd || pwd.length < 4) return toast("⚠️ Sandi admin room min. 4 karakter");
+    try {
+      await db.ref(metaPath("admin_password")).set(pwd);
+      setRoomAdminPassword(pwd);
+      toast("✅ Sandi admin room disimpan");
+    } catch { toast("⚠️ Gagal simpan sandi admin room"); }
   };
   const saveRoomName = async () => {
     if (!isAdmin || !roomCode) return;
@@ -4108,7 +4645,7 @@ if (selectedKeys.length === 1) {
         if (!next.find(r => r.code === roomCode)) next.unshift({ code: roomCode, name, lastAt: Date.now() });
         localStorage.setItem("absensi_rooms_history", JSON.stringify(next.slice(0, MAX_ROOM_HISTORY)));
       } catch {}
-      toast("✅ Nama kelas disimpan");
+      toast("✅ Nama kegiatan disimpan");
     } catch { toast("⚠️ Gagal simpan nama"); }
     setRoomManageBusy(false);
   };
@@ -4155,10 +4692,10 @@ if (selectedKeys.length === 1) {
       setCurrentRoom(newCode);
       setRoomCodeDraft(newCode);
       setShowRoomManage(false);
-      toast("✅ Kode kelas diubah: " + oldCode + " → " + newCode);
+      toast("✅ Kode kegiatan diubah: " + oldCode + " → " + newCode);
     } catch (e) {
       console.error(e);
-      toast("⚠️ Gagal ubah kode kelas");
+      toast("⚠️ Gagal ubah kode kegiatan");
     }
     setRoomManageBusy(false);
   };
@@ -4232,7 +4769,7 @@ if (selectedKeys.length === 1) {
   const deleteRoomPermanently = async () => {
     if (!isAdmin || !roomCode) return;
     if (deleteRoomTyped.trim().toUpperCase() !== roomCode) {
-      return toast("⚠️ Ketik kode kelas tepat: " + roomCode);
+      return toast("⚠️ Ketik kode kegiatan tepat: " + roomCode);
     }
     setRoomManageBusy(true);
     try {
@@ -4308,29 +4845,44 @@ if (selectedKeys.length === 1) {
   const hubCreateRoom = async () => {
     const c = hubCreateCode.trim().toUpperCase();
     const name = hubCreateName.trim() || c;
-    if (!c) return toast("⚠️ Kode kelas wajib");
+    if (!c) return toast("⚠️ Kode kegiatan wajib");
     if (!/^[A-Z0-9_-]{2,24}$/.test(c)) return toast("⚠️ Format kode: huruf/angka/_/- (2-24)");
     setHubBusy(true);
     try {
       const snap = await db.ref(roomInfoPath(c)).once("value");
       if (snap.val()) { setHubBusy(false); return toast("⚠️ Kode sudah dipakai"); }
       await db.ref(roomInfoPath(c)).set({ name, createdAt: Date.now(), createdBy: "admin-hub" });
-      await db.ref(`${FB_ROOT}/rooms/${c}/meta/admin_password`).set(RESET_PASSWORD);
+      const roomPwd = String(hubCreatePwd || "").trim();
+      // Sandi admin room opsional (bukan sandi super). Kosong = belum bisa login admin room sampai diisi di panel.
+      if (roomPwd) await db.ref(`${FB_ROOT}/rooms/${c}/meta/admin_password`).set(roomPwd);
+      else await db.ref(`${FB_ROOT}/rooms/${c}/meta/admin_password`).set(null);
       await db.ref(`${FB_ROOT}/rooms/${c}/meta/program_config`).set(makeDefaultProgramConfig());
       await db.ref(`${FB_ROOT}/rooms/${c}/meta/general_settings`).set({ ...DEFAULT_GENERAL });
       await db.ref(`${FB_ROOT}/rooms/${c}/meta/izin_options`).set([...DEFAULT_IZIN_OPTIONS]);
-      setHubCreateCode(""); setHubCreateName("");
-      toast("✅ Kelas " + c + " dibuat");
+      setHubCreateCode(""); setHubCreateName(""); setHubCreatePwd("");
+      toast("✅ Kegiatan " + c + " dibuat" + (String(hubCreatePwd || "").trim() ? " (ada sandi admin room)" : " (belum ada sandi admin room)"));
       loadHubRooms();
-    } catch { toast("⚠️ Gagal buat kelas"); }
+    } catch { toast("⚠️ Gagal buat kegiatan"); }
     setHubBusy(false);
   };
+  const hubSaveRoomPwd = async (code, pwdRaw) => {
+    const c = String(code || "").trim().toUpperCase();
+    const pwd = String(pwdRaw || "").trim();
+    if (!c) return;
+    if (pwd && pwd.length < 4) return toast("⚠️ Sandi min. 4 karakter");
+    try {
+      await db.ref(`${FB_ROOT}/rooms/${c}/meta/admin_password`).set(pwd || null);
+      toast(pwd ? ("✅ Sandi admin room " + c + " disimpan") : ("✅ Sandi admin room " + c + " dihapus"));
+    } catch { toast("⚠️ Gagal simpan sandi"); }
+  };
+
   const hubEnterRoom = (code, name) => {
     setShowAdminHub(false);
     setShowJoinScreen(false);
     setCurrentRoom(code);
     setRoomCode(code);
     setRoomName(name || code);
+    setAdminScope("all");
     setAppMode("admin");
     try { localStorage.setItem("absensi_current_room", code); } catch {}
     try {
@@ -4431,7 +4983,7 @@ if (selectedKeys.length === 1) {
   };
 
   const handleLeaveRoom = () => {
-    if (!confirm("Keluar dari kelas \"" + (roomName || roomCode) + "\"?\n\nData absensi tetap aman tersimpan di Firebase.")) return;
+    if (!confirm("Keluar dari kegiatan \"" + (roomName || roomCode) + "\"?\n\nData absensi tetap aman tersimpan di Firebase.")) return;
     try { localStorage.removeItem("absensi_current_room"); } catch {}
     setRoomCode(""); setCurrentRoom(""); setRoomName("");
     setStudents([]); setGenders({}); setAttendance({}); setIzinReasons({});
@@ -4455,8 +5007,9 @@ if (selectedKeys.length === 1) {
     try { localStorage.setItem("absensi_current_room", code); } catch {}
     setShowJoinScreen(false);
     setShowAdminHub(false);
+    setAdminScope(role === "admin" ? "all" : null);
     setAppMode(role === "admin" ? "admin" : "siswa");
-    toast("✅ Masuk kelas: " + (name || code));
+    toast("✅ Masuk kegiatan: " + (name || code));
   };
 
   if (showAdminHub && !roomCode) {
@@ -4467,7 +5020,7 @@ if (selectedKeys.length === 1) {
         h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, flexWrap: "wrap", gap: 12 } }, [
           h("div", null, [
             h("div", { style: { fontSize: 22, fontWeight: 900, color: "#0f172a" } }, "🔒 Panel Admin"),
-            h("div", { style: { fontSize: 13, color: "#64748b", fontWeight: 600, marginTop: 4 } }, "Template umum — kelola semua kelas, tanpa masuk kelas spesifik")
+            h("div", { style: { fontSize: 13, color: "#64748b", fontWeight: 600, marginTop: 4 } }, "Template umum — kelola semua kelas, tanpa masuk kegiatan spesifik")
           ]),
           h("button", {
             onClick: exitAdminHub,
@@ -4476,7 +5029,7 @@ if (selectedKeys.length === 1) {
         ]),
 
         h("div", { style: { background: "#fff", borderRadius: 20, padding: 20, border: "1px solid #e2e8f0", boxShadow: "0 8px 30px rgba(0,0,0,.04)", marginBottom: 16 } }, [
-          h("div", { style: { fontSize: 14, fontWeight: 800, marginBottom: 12 } }, "➕ Buat Kelas Baru"),
+          h("div", { style: { fontSize: 14, fontWeight: 800, marginBottom: 12 } }, "➕ Buat Kegiatan Baru"),
           h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 } }, [
             h("input", {
               type: "text", value: hubCreateCode,
@@ -4491,16 +5044,22 @@ if (selectedKeys.length === 1) {
               style: { height: 44, padding: "0 12px", borderRadius: 12, border: "1px solid #cbd5e1", fontSize: 14, fontWeight: 600, outline: "none" }
             })
           ]),
+          h("input", {
+            type: "text", value: hubCreatePwd,
+            onChange: e => setHubCreatePwd(e.target.value),
+            placeholder: "Sandi admin room (opsional) — untuk klien room ini",
+            style: { width: "100%", height: 44, padding: "0 12px", borderRadius: 12, border: "1px solid #c4b5fd", background: "#faf5ff", fontSize: 13, fontWeight: 700, outline: "none", marginBottom: 10 }
+          }),
           h("button", {
             onClick: hubCreateRoom, disabled: hubBusy,
             style: { width: "100%", height: 44, borderRadius: 12, border: "none", background: "#0f172a", color: "#fff", fontWeight: 800, fontSize: 14, cursor: hubBusy ? "wait" : "pointer", opacity: hubBusy ? 0.6 : 1 }
-          }, hubBusy ? "Memproses..." : "Buat Kelas")
+          }, hubBusy ? "Memproses..." : "Buat Kegiatan")
         ]),
 
         h("div", { style: { background: "#fff", borderRadius: 20, padding: 20, border: "1px solid #e2e8f0", boxShadow: "0 8px 30px rgba(0,0,0,.04)", marginBottom: 16 } }, [
           h("div", { style: { fontSize: 14, fontWeight: 800, marginBottom: 6 } }, "📂 Import dari JSON"),
           h("div", { style: { fontSize: 11, color: "#94a3b8", fontWeight: 600, lineHeight: 1.5, marginBottom: 12 } },
-            "Bisa import file backup atau JSON yang diedit manual (format absensi-lp2ssc). Yang ikut: info, meta/pengaturan, daftar siswa. Data absensi harian TIDAK ada di JSON."),
+            "Bisa import file backup atau JSON yang diedit manual (format absensi-lp2ssc). Yang ikut: info, meta/pengaturan, daftar anggota. Data absensi harian TIDAK ada di JSON."),
           h("label", {
             style: { display: "block", width: "100%", padding: "14px 16px", borderRadius: 12, border: "2px dashed #c4b5fd", background: "#faf5ff", textAlign: "center", cursor: "pointer", fontWeight: 800, fontSize: 13, color: "#6d28d9" }
           }, [
@@ -4572,6 +5131,20 @@ if (selectedKeys.length === 1) {
                     style: { height: 36, padding: "0 10px", borderRadius: 10, border: "1px solid #fecaca", background: "#fef2f2", color: "#b91c1c", fontWeight: 800, fontSize: 11, cursor: "pointer" }
                   }, "Hapus semua")
                 ])
+              ]),
+              h("div", { style: { display: "flex", gap: 8, marginTop: 10, alignItems: "center" } }, [
+                h("input", {
+                  type: "text",
+                  value: (hubRoomPwdEdit && hubRoomPwdEdit[r.code]) || "",
+                  onChange: e => setHubRoomPwdEdit(prev => ({ ...(prev || {}), [r.code]: e.target.value })),
+                  placeholder: "Sandi admin room (opsional)",
+                  style: { flex: 1, height: 36, padding: "0 10px", borderRadius: 10, border: "1px solid #e2e8f0", fontSize: 12, fontWeight: 700, outline: "none", background: "#f8fafc" }
+                }),
+                h("button", {
+                  type: "button",
+                  onClick: () => hubSaveRoomPwd(r.code, (hubRoomPwdEdit && hubRoomPwdEdit[r.code]) || ""),
+                  style: { height: 36, padding: "0 12px", borderRadius: 10, border: "none", background: "#7c3aed", color: "#fff", fontWeight: 800, fontSize: 11, cursor: "pointer", whiteSpace: "nowrap" }
+                }, "Simpan sandi")
               ])
             ])
           )
@@ -4584,7 +5157,7 @@ if (selectedKeys.length === 1) {
               hubDeleteTarget.mode === "structure" ? "Hapus struktur (JSON)?" : "Hapus semua data?"),
             h("div", { style: { fontSize: 13, color: "#64748b", lineHeight: 1.5, marginBottom: 14, fontWeight: 600 } },
               hubDeleteTarget.mode === "structure"
-                ? ["Hapus info, pengaturan, jadwal, daftar siswa kelas ", h("strong", null, hubDeleteTarget.code), ". Data absensi harian di Firebase TETAP tersimpan."]
+                ? ["Hapus info, pengaturan, jadwal, daftar anggota kelas ", h("strong", null, hubDeleteTarget.code), ". Data absensi harian di Firebase TETAP tersimpan."]
                 : ["Hapus TOTAL kelas ", h("strong", null, hubDeleteTarget.code), " termasuk SEMUA data absensi di Firebase. Tidak bisa dibatalkan."]
             ),
             h("div", { style: { fontSize: 12, fontWeight: 700, color: "#7f1d1d", marginBottom: 6 } }, "Ketik kode: " + hubDeleteTarget.code),
@@ -4634,12 +5207,12 @@ if (selectedKeys.length === 1) {
       h("span", null, statusText),
       h("span", { style: { opacity: 0.35 } }, "·"),
       h("button", {
-        onClick: () => { copyText(roomCode); toast("📋 Kode kelas disalin: " + roomCode); },
-        title: "Klik untuk salin kode kelas",
+        onClick: () => { copyText(roomCode); toast("📋 Kode kegiatan disalin: " + roomCode); },
+        title: "Klik untuk salin kode kegiatan",
         style: { padding: "4px 10px", borderRadius: 999, fontSize: 11, fontWeight: 800, background: "#7c3aed", color: "#fff", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 4 }
       }, ["🏫 ", roomName || roomCode, " 📋"]),
       h("span", { style: { padding: "4px 10px", borderRadius: 999, fontSize: 11, fontWeight: 800, background: isAdmin ? "#0f172a" : "#e2e8f0", color: isAdmin ? "#fff" : "#475569" } },
-        isAdmin ? "MODE ADMIN" : "MODE SISWA"),
+        isAdmin ? (isFullAdmin ? "MODE ADMIN" : "ADMIN KEGIATAN") : "MODE ANGGOTA"),
       !isAdmin && h("button", {
         onClick: () => { setAdminPassword(""); setAdminAuthError(""); setShowAdminAuth(true); setTimeout(() => adminPwdRef.current?.focus(), 80); },
         style: { height: 28, padding: "0 12px", borderRadius: 999, border: "1px solid rgba(0,0,0,.15)", background: "#fff", fontWeight: 800, fontSize: 11, cursor: "pointer", color: "#0f172a" }
@@ -4652,12 +5225,12 @@ if (selectedKeys.length === 1) {
         onClick: openSettings,
         style: { height: 28, padding: "0 12px", borderRadius: 999, border: "1px solid rgba(0,0,0,.12)", background: "#fff", fontWeight: 800, fontSize: 11, cursor: "pointer", color: "#0f172a" }
       }, "⚙️ Pengaturan"),
-      isAdmin && h("button", {
+      isFullAdmin && h("button", {
         onClick: openRoomManage,
         style: { height: 28, padding: "0 12px", borderRadius: 999, border: "1px solid rgba(124,58,237,.25)", background: "#f5f3ff", fontWeight: 800, fontSize: 11, cursor: "pointer", color: "#6d28d9" }
-      }, "🏫 Kelola Kelas"),
+      }, "🏫 Kelola Kegiatan"),
       isAdmin && h("button", {
-        onClick: () => { setAppMode("siswa"); setShowManage(false); toast("✅ Mode Siswa"); },
+        onClick: () => { setAppMode("siswa"); setAdminScope(null); setShowManage(false); toast("✅ Mode Anggota"); },
         style: { height: 28, padding: "0 12px", borderRadius: 999, border: "none", background: "#fee2e2", fontWeight: 800, fontSize: 11, cursor: "pointer", color: "#991b1b" }
       }, "Keluar Admin"),
       h("button", {
@@ -4669,7 +5242,7 @@ if (selectedKeys.length === 1) {
         onClick: () => handleLeaveRoom(),
         title: "Ganti ke kelas lain",
         style: { height: 28, padding: "0 12px", borderRadius: 999, border: "1px solid rgba(0,0,0,.12)", background: "#fff", fontWeight: 800, fontSize: 11, cursor: "pointer", color: "#0f172a" }
-      }, "🚪 Ganti Kelas"),
+      }, "🚪 Ganti Kegiatan"),
       isAdmin && pendingNameRequests.length > 0 && h("button", {
         onClick: () => {
           setApproveTargetBatch(batchKey || "");
@@ -4682,7 +5255,19 @@ if (selectedKeys.length === 1) {
           fontWeight: 800, fontSize: 11, cursor: "pointer",
           boxShadow: "0 4px 14px rgba(234,88,12,.35)"
         }
-      }, "📝 Ajuan Nama (" + pendingNameRequests.length + ")")
+      }, "➕ Ajuan Nama (" + pendingNameRequests.length + ")"),
+      isAdmin && pendingStatusRequests.length > 0 && h("button", {
+        onClick: () => {
+          setStatusApproveSelected({});
+          setShowStatusRequestAdmin(true);
+        },
+        style: {
+          height: 36, padding: "0 14px", borderRadius: 999,
+          border: "none", background: "#b45309", color: "#fff",
+          fontWeight: 800, fontSize: 11, cursor: "pointer",
+          boxShadow: "0 4px 14px rgba(180,83,9,.35)"
+        }
+      }, "📝 Ajuan Status (" + pendingStatusRequests.length + ")")
     ]),
 
     h("div", { style:{ maxWidth:960, margin:"0 auto", padding:"24px 16px 0" } }, [
@@ -4693,7 +5278,7 @@ if (selectedKeys.length === 1) {
             h("div", { style:{ minWidth: 0 } }, [
               h("div", { style:{ fontSize:18, fontWeight:800, letterSpacing:"-0.025em" } }, (validSub && subExists && subExists.emoji ? subExists.emoji + " " : "") + generalSettings.header),
               h("div", { style:{ fontSize:11, fontWeight:600, letterSpacing:"0.14em", color:"rgba(0,0,0,.4)", marginTop:4 } },
-                `${programLabel.toUpperCase()}${validSub ? " • " + subLabel.toUpperCase() : ""} • ${list.length} SISWA • ${syncing ? "MENYIMPAN..." : loadingFb ? "MEMUAT..." : "LP2SSC"}`)
+                `${programLabel.toUpperCase()}${validSub ? " • " + subLabel.toUpperCase() : ""} • ${list.length} ANGGOTA • ${syncing ? "MENYIMPAN..." : loadingFb ? "MEMUAT..." : "LP2SSC"}`)
             ])
           ]),
           h("div", { style:{ display:"flex", alignItems:"center", gap:8 } }, [
@@ -4768,7 +5353,7 @@ if (selectedKeys.length === 1) {
                 );
               })()
             ]),
-            h("span", { style: { fontSize:11, fontWeight:700, letterSpacing:"0.1em", padding:"6px 12px", borderRadius:999, background:"rgba(255,255,255,.25)", flexShrink: 0 } }, `${list.length} SISWA`)
+            h("span", { style: { fontSize:11, fontWeight:700, letterSpacing:"0.1em", padding:"6px 12px", borderRadius:999, background:"rgba(255,255,255,.25)", flexShrink: 0 } }, `${list.length} ANGGOTA`)
           ])
         ])
       ]),
@@ -4785,9 +5370,9 @@ if (selectedKeys.length === 1) {
           else if (closed) msg = "⛔ Absen ditutup. Buka " + schedText + "." + dayPart;
           else if (currentSchedule.enabled) {
             const secs = secondsUntilClose(currentSchedule.open, currentSchedule.close);
-            msg = "Mode Siswa: isi absen hari ini · " + schedText + " · ⏳ Tutup dalam " + formatCountdown(secs) + dayPart;
+            msg = "Mode Anggota: isi absen hari ini · " + schedText + " · ⏳ Tutup dalam " + formatCountdown(secs) + dayPart;
           } else {
-            msg = "Mode Siswa: isi absen hari ini (jadwal tidak aktif)" + dayPart;
+            msg = "Mode Anggota: isi absen hari ini (jadwal tidak aktif)" + dayPart;
           }
           return h("div", {
             style: { marginTop: 16, padding: "12px 16px", borderRadius: 14, background: isRed ? "#fef2f2" : "#eff6ff", border: isRed ? "1px solid #fecaca" : "1px solid #bfdbfe", color: isRed ? "#991b1b" : "#1e40af", fontSize: 13, fontWeight: 600, lineHeight: 1.45 }
@@ -4940,7 +5525,7 @@ if (selectedKeys.length === 1) {
     pointerEvents: loadingFb ? "none" : "auto"
   }
 }, loadingFb ? "⏳ Memuat..." : (belum ? `${belum} belum absen` : "Semua sudah diabsen")),
-            h("span", { style:{ fontSize:11, letterSpacing:"0.1em" } }, `${list.length} SISWA`)
+            h("span", { style:{ fontSize:11, letterSpacing:"0.1em" } }, `${list.length} ANGGOTA`)
           ])
         ]),
 
@@ -5057,7 +5642,7 @@ if (selectedKeys.length === 1) {
         h("div", { style: { marginTop:24, display:"grid", gridTemplateColumns:"repeat(auto-fill,minmax(280px,1fr))", gap:12, opacity: loadingFb ? 0.5 : 1, transition: "opacity .3s" } },
           list.length === 0 && h("div", { style: { gridColumn: "1 / -1", padding: 40, textAlign: "center", borderRadius: 20, background: "#fff", border: "2px dashed #e2e8f0" } }, [
             h("div", { style: { fontSize: 40, marginBottom: 8 } }, "👥"),
-            h("div", { style: { fontSize: 14, fontWeight: 700, color: "#64748b" } }, "Belum ada siswa"),
+            h("div", { style: { fontSize: 14, fontWeight: 700, color: "#64748b" } }, "Belum ada anggota"),
             isAdmin && h("div", { style: { fontSize: 12, color: "#94a3b8", marginTop: 4, fontWeight: 600 } }, "Klik 👥 Kelola Anggota untuk menambah")
           ]),
           list.map((name, idx) => {
@@ -5068,7 +5653,35 @@ if (selectedKeys.length === 1) {
             const showSudahHeader = (!!st) && (idx === 0 || !prevMarked);
             const showBelumHeader = (!st) && idx === 0;
             return h(React.Fragment, { key: name }, [
-              showBelumHeader && h("div", { style: { margin: "4px 0 8px", padding: "8px 12px", borderRadius: 10, background: "#fff7ed", border: "1px solid #fed7aa", fontSize: 12, fontWeight: 800, color: "#9a3412" } }, "⏳ Belum absen — absen dari sini lebih gampang"),
+              showBelumHeader && h("div", { key: "hdr-belum-wrap", style: { margin: "4px 0 8px" } }, [
+                h("div", { style: { padding: "8px 12px", borderRadius: 10, background: "#fff7ed", border: "1px solid #fed7aa", fontSize: 12, fontWeight: 800, color: "#9a3412", marginBottom: (siswaUi && siswaUi.showInisialAZ !== false) ? 8 : 0 } }, "⏳ Belum absen — absen dari sini lebih gampang"),
+                (siswaUi && siswaUi.showInisialAZ !== false) && h("div", {
+                  id: "az-jump-bar",
+                  style: { display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }
+                }, [
+                  ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").map(L => {
+                  const has = list.some(n => !normalizeStatus(attendance[n]) && n.charAt(0).toUpperCase() === L);
+                  return h("button", {
+                    key: L,
+                    type: "button",
+                    disabled: !has,
+                    onClick: () => {
+                      const target = list.find(n => !normalizeStatus(attendance[n]) && n.charAt(0).toUpperCase() === L);
+                      if (!target) return;
+                      setAzJumpLetter(L);
+                      const el = Array.from(document.querySelectorAll("[data-student-name]")).find(e => e.getAttribute("data-student-name") === target);
+                      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+                    },
+                    style: {
+                      width: 28, height: 28, borderRadius: 8, fontSize: 11, fontWeight: 800, cursor: has ? "pointer" : "default",
+                      border: azJumpLetter === L ? "none" : "1px solid #e2e8f0",
+                      background: azJumpLetter === L ? "#0f172a" : (has ? "#fff" : "#f8fafc"),
+                      color: azJumpLetter === L ? "#fff" : (has ? "#334155" : "#cbd5e1")
+                    }
+                  }, L);
+                })
+                ])
+              ]),
               showSudahHeader && h("div", { style: { margin: "12px 0 8px", padding: "8px 12px", borderRadius: 10, background: "#f0fdf4", border: "1px solid #bbf7d0", fontSize: 12, fontWeight: 800, color: "#166534" } }, "✅ Sudah ada keterangan"),
               h("div", {
               key: name + "-card",
@@ -5170,6 +5783,32 @@ if (selectedKeys.length === 1) {
               st === "IZIN" && izinReasons[name] && h("div", { style: { marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 12px", borderRadius: 10, background: "rgba(59,130,246,.1)", border: "1px solid rgba(59,130,246,.2)" } }, [
                 h("div", { style: { fontSize: 12, fontWeight: 700, color: "#1e3a8a", minWidth: 0 } }, `${izinEmoji(izinReasons[name])} ${izinReasons[name]}`),
                 isAdmin && h("button", { onClick: () => setChangeReasonConfirm(name), style: { flexShrink: 0, padding: "4px 10px", borderRadius: 8, fontSize: 11, fontWeight: 700, border: "1px solid rgba(59,130,246,.35)", background: "#fff", color: "#1e40af", cursor: "pointer" } }, "Ganti")
+              ]),
+              st === "SAKIT" && generalSettings && generalSettings.enableSakitReason && izinReasons[name] && h("div", { style: { marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 12px", borderRadius: 10, background: "rgba(239,68,68,.08)", border: "1px solid rgba(239,68,68,.2)" } }, [
+                h("div", { style: { fontSize: 12, fontWeight: 700, color: "#991b1b", minWidth: 0 } }, "🤒 " + izinReasons[name]),
+                isAdmin && h("button", { onClick: () => openIzinPopup(name, "SAKIT"), style: { flexShrink: 0, padding: "4px 10px", borderRadius: 8, fontSize: 11, fontWeight: 700, border: "1px solid rgba(239,68,68,.35)", background: "#fff", color: "#b91c1c", cursor: "pointer" } }, "Ganti")
+              ]),
+              isAdmin && h("div", { style: { marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 } }, [
+                h("div", { style: { fontSize: 11, fontWeight: 700, color: (autoStatusMap[name] && autoStatusMap[name].enabled) ? "#b45309" : "#94a3b8" } },
+                  (autoStatusMap[name] && autoStatusMap[name].enabled)
+                    ? ("🔁 Auto " + (autoStatusMap[name].status || "IZIN") + (autoStatusMap[name].reason ? (" · " + autoStatusMap[name].reason) : "") + " tiap hari")
+                    : "Auto status harian: mati"),
+                h("button", {
+                  type: "button",
+                  onClick: () => {
+                    const on = !!(autoStatusMap[name] && autoStatusMap[name].enabled);
+                    if (on) return toggleAutoStatus(name, false);
+                    const st0 = normalizeStatus(attendance[name]) || "IZIN";
+                    const reason0 = st0 === "IZIN" ? (izinReasons[name] || "Mekah") : "";
+                    toggleAutoStatus(name, true, st0, reason0);
+                  },
+                  style: {
+                    height: 28, padding: "0 10px", borderRadius: 8, fontSize: 11, fontWeight: 800, cursor: "pointer",
+                    border: "1px solid #fed7aa",
+                    background: (autoStatusMap[name] && autoStatusMap[name].enabled) ? "#fff7ed" : "#fff",
+                    color: "#c2410c"
+                  }
+                }, (autoStatusMap[name] && autoStatusMap[name].enabled) ? "Matikan" : "Aktifkan auto")
               ])
             ])
             ]);
@@ -5304,18 +5943,19 @@ if (selectedKeys.length === 1) {
         h("div", { style:{ display:"flex", gap:12, alignItems:"flex-start", marginBottom:18 } }, [
           h("div", { style: { width:40, height:40, borderRadius:999, flexShrink:0, background:"#dbeafe", color:"#2563eb", display:"flex", alignItems:"center", justifyContent:"center", fontSize:18 } }, "ℹ️"),
           h("div", { style:{ flex:1, paddingRight:24 } }, [
-            h("div", { style:{ fontSize:15, fontWeight:700, color:"#18181b" } }, "Pilih Alasan Izin"),
-            h("div", { style:{ marginTop:4, fontSize:13, color:"#52525b", lineHeight:1.4 } }, ["Untuk ", h("span", { style:{ fontWeight:700 } }, izinPopup)])
+            h("div", { style:{ fontSize:15, fontWeight:700, color:"#18181b" } },
+              (izinPopup && izinPopup.mode === "SAKIT") ? "Pilih Alasan Sakit" : "Pilih Alasan Izin"),
+            h("div", { style:{ marginTop:4, fontSize:13, color:"#52525b", lineHeight:1.4 } }, ["Untuk ", h("span", { style:{ fontWeight:700 } }, (izinPopup && izinPopup.name) || "")])
           ])
         ]),
         h("div", { style:{ display:"flex", flexWrap:"wrap", gap:8, marginBottom:14 } },
-          izinOptions.map(opt => h("button", { key: opt, onClick: () => applyIzinReason(izinPopup, opt), style: { flex: "1 1 40%", minWidth: 110, padding: "12px 14px", borderRadius: 12, border: "1px solid rgba(59,130,246,.3)", background: "#eff6ff", color: "#1e40af", fontWeight: 700, fontSize: 13, cursor: "pointer", textAlign: "center" } }, opt))
+          (izinPopup && izinPopup.mode === "SAKIT" ? ["Demam", "Flu", "Sakit perut", "Migrain", "Lainnya"] : izinOptions).map(opt => h("button", { key: opt, onClick: () => applyIzinReason(izinPopup.name, opt, izinPopup.mode), style: { flex: "1 1 40%", minWidth: 110, padding: "12px 14px", borderRadius: 12, border: "1px solid rgba(59,130,246,.3)", background: "#eff6ff", color: "#1e40af", fontWeight: 700, fontSize: 13, cursor: "pointer", textAlign: "center" } }, opt))
         ),
         h("div", { style:{ fontSize:11, fontWeight:700, color:"#94a3b8", marginBottom:6 } }, "ATAU ISI CUSTOM"),
-        h("input", { ref: customInputRef, type: "text", value: izinCustomTemp, onChange: e => setIzinCustomTemp(e.target.value), onKeyDown: e => { if (e.key === "Enter") applyIzinReason(izinPopup, izinCustomTemp); }, placeholder: "Contoh: Acara keluarga", style: { width: "100%", padding: "12px 14px", borderRadius: 12, fontSize: 14, fontWeight: 600, border: "1px solid #cbd5e1", outline: "none", marginBottom: 14 } }),
+        h("input", { ref: customInputRef, type: "text", value: izinCustomTemp, onChange: e => setIzinCustomTemp(e.target.value), onKeyDown: e => { if (e.key === "Enter") applyIzinReason(izinPopup.name, izinCustomTemp, izinPopup.mode); }, placeholder: "Contoh: Acara keluarga", style: { width: "100%", padding: "12px 14px", borderRadius: 12, fontSize: 14, fontWeight: 600, border: "1px solid #cbd5e1", outline: "none", marginBottom: 14 } }),
         h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
           h("button", { onClick: () => { setIzinPopup(null); setIzinCustomTemp(""); }, style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, color:"#3f3f46", cursor:"pointer" } }, "Batal"),
-          h("button", { onClick: () => applyIzinReason(izinPopup, izinCustomTemp), style: { borderRadius:999, background:"#3b82f6", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Simpan")
+          h("button", { onClick: () => applyIzinReason(izinPopup.name, izinCustomTemp, izinPopup.mode), style: { borderRadius:999, background:"#3b82f6", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Simpan")
         ])
       ])
     ]),
@@ -5332,7 +5972,7 @@ if (selectedKeys.length === 1) {
         ]),
         h("div", { style:{ marginTop:24, display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
           h("button", { onClick: () => setChangeReasonConfirm(null), style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, color:"#3f3f46", cursor:"pointer" } }, "Tidak"),
-          h("button", { onClick: () => { const name = changeReasonConfirm; setChangeReasonConfirm(null); openIzinPopup(name); }, style: { borderRadius:999, background:"#3b82f6", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Ya, Ganti")
+          h("button", { onClick: () => { const name = changeReasonConfirm; setChangeReasonConfirm(null); openIzinPopup(name, "IZIN"); }, style: { borderRadius:999, background:"#3b82f6", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Ya, Ganti")
         ])
       ])
     ]),
@@ -5371,7 +6011,7 @@ if (selectedKeys.length === 1) {
 
     bulkIzinStep === 2 && h("div", { style:{ display:"flex", flexDirection:"column", flex:1, minHeight:0 } }, [
       h("div", { style:{ marginBottom:12, paddingRight:30 } }, [
-        h("div", { style:{ fontSize:15, fontWeight:800 } }, "Pilih Siswa"),
+        h("div", { style:{ fontSize:15, fontWeight:800 } }, "Pilih Anggota"),
         h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginTop:2 } }, "Alasan: ", h("span", { style:{ color:"#1e40af", fontWeight:800 } }, bulkIzinReason))
       ]),
 
@@ -6085,19 +6725,17 @@ h("button", {
       h("div", { onClick: () => { setShowAdminAuth(false); setAdminPassword(""); }, style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
       h("div", { style: { position:"relative", width:"100%", maxWidth:380, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
         h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6 } }, "🔒 Masuk Mode Admin"),
-        h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:14, lineHeight:1.4 } }, "Masukkan password admin kelas \"" + (roomName || roomCode) + "\""),
+        h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:14, lineHeight:1.45 } }, "Sandi lembaga = admin penuh. Kode akses kegiatan = langsung masuk 1 kegiatan saja."),
         h("input", { ref: adminPwdRef, type: "Password", autoComplete: "off", value: adminPassword, onChange: e => { setAdminPassword(e.target.value); setAdminAuthError(""); }, onKeyDown: e => {
           if (e.key === "Enter") {
-            if ((adminPassword || "").trim() !== roomAdminPassword) { setAdminAuthError("Password salah"); toast("⚠️ Password salah"); return; }
-            setAppMode("admin"); setShowAdminAuth(false); setAdminPassword(""); toast("✅ Mode Admin aktif");
+            if (!tryAdminLogin(adminPassword)) return;
           }
-        }, placeholder: "Password admin...", style: { width:"100%", padding:"12px 14px", borderRadius:12, fontSize:14, fontWeight:600, border: adminAuthError ? "1px solid #ef4444" : "1px solid #cbd5e1", outline:"none" } }),
+        }, placeholder: "Sandi admin / kode akses kegiatan...", style: { width:"100%", padding:"12px 14px", borderRadius:12, fontSize:14, fontWeight:600, border: adminAuthError ? "1px solid #ef4444" : "1px solid #cbd5e1", outline:"none" } }),
         adminAuthError && h("div", { style:{ marginTop:6, fontSize:12, fontWeight:700, color:"#dc2626" } }, adminAuthError),
         h("div", { style:{ marginTop:16, display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
           h("button", { onClick: () => { setShowAdminAuth(false); setAdminPassword(""); }, style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Batal"),
           h("button", { onClick: () => {
-            if ((adminPassword || "").trim() !== roomAdminPassword) { setAdminAuthError("Password salah"); toast("⚠️ Password salah"); return; }
-            setAppMode("admin"); setShowAdminAuth(false); setAdminPassword(""); toast("✅ Mode Admin aktif");
+            if (!tryAdminLogin(adminPassword)) return;
           }, style: { borderRadius:999, background:"#0f172a", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Masuk")
         ])
       ])
@@ -6108,7 +6746,7 @@ h("button", {
       h("div", { style: { position:"relative", width:"100%", maxWidth:460, maxHeight:"92vh", overflowY:"auto", borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
         h("button", { onClick: () => setShowAutoResetSettings(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14 } }, "✕"),
         h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6, paddingRight: 30 } }, "⏰ Jadwal Absen"),
-        h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:16, lineHeight:1.45 } }, "Siswa hanya bisa isi absen di jam buka–tutup. Setiap sub bisa punya jam sendiri."),
+        h("div", { style:{ fontSize:13, color:"#64748b", marginBottom:16, lineHeight:1.45 } }, "Anggota hanya bisa isi absen di jam buka–tutup. Setiap sub bisa punya jam sendiri."),
 
         h("div", { style: { fontSize: 12, fontWeight: 800, color: "#0f172a", marginBottom: 8 } }, "🏫 Default Kelas"),
         h("label", { style: { display:"flex", alignItems:"center", gap:10, marginBottom:12, fontWeight:700, fontSize:13, cursor:"pointer" } }, [
@@ -6270,7 +6908,7 @@ h("button", {
             h("span", { style:{ fontSize:12, color:"#64748b", fontWeight:600 } }, "Hadir/Sakit/Izin/Alfa dikelompokkan · semua batch")
           ]),
           h("button", { onClick: () => doSalinPro("2"), style: { width:"100%", padding:"16px 18px", borderRadius:14, textAlign:"left", border: "2px solid " + theme.accent, background: theme.accent, cursor:"pointer", display:"flex", flexDirection:"column", gap:4 } }, [
-            h("span", { style:{ fontWeight:800, fontSize:14, color:"#fff" } }, "📋 Format 2 — Per Siswa + Emoji"),
+            h("span", { style:{ fontWeight:800, fontSize:14, color:"#fff" } }, "📋 Format 2 — Per Anggota + Emoji"),
             h("span", { style:{ fontSize:12, color:"rgba(255,255,255,.85)", fontWeight:600 } }, "Nomor + nama + emoji status · semua batch")
           ])
         ]),
@@ -6296,14 +6934,17 @@ h("button", {
               h("button", {
                 key: r.batchKey + "-" + r.name + "-" + i,
                 onClick: () => {
-                  if (!r.isActive) return toast("📴 Sub/program ini tidak aktif hari ini");
+                  if (!r.isActive) {
+                    setSearchConfirmInactive({ name: r.name, batchKey: r.batchKey, label: r.label });
+                    return;
+                  }
                   goToStudent(r.name, r.batchKey);
                 },
-                disabled: !r.isActive,
+                disabled: false,
                 style: {
                   display: "flex", alignItems: "center", gap: 12, width: "100%", padding: "12px 16px", border: "none",
                   background: !r.isActive ? "#f8fafc" : (r.isCurrent ? "rgba(16,185,129,.10)" : "transparent"),
-                  cursor: r.isActive ? "pointer" : "not-allowed",
+                  cursor: "pointer",
                   textAlign: "left",
                   borderBottom: "1px solid #f1f5f9",
                   borderLeft: r.isCurrent && r.isActive ? "3px solid #10b981" : (r.isActive ? "3px solid " + getProgramTheme(programConfig, programOfBatch(r.batchKey)).accent : "3px solid #e2e8f0"),
@@ -6419,14 +7060,32 @@ h("button", {
       h("div", { onClick: () => setShowSettings(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
       h("div", { style: { position:"relative", width:"100%", maxWidth:640, maxHeight:"90vh", overflowY:"auto", borderRadius:20, background:"#fff", padding: "16px 14px 20px", boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease", WebkitOverflowScrolling: "touch" } }, [
         h("button", { onClick: () => setShowSettings(false), style: { position:"absolute", right:10, top:10, width:30, height:30, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", fontSize:13, zIndex: 2 } }, "✕"),
-        h("div", { style:{ fontSize:15, fontWeight:800, marginBottom:4, paddingRight: 28 } }, "⚙️ Pengaturan Kelas"),
-        h("div", { style:{ fontSize:11, color:"#64748b", marginBottom:12, lineHeight:1.4 } }, "Berlaku untuk kelas \"" + (roomName || roomCode) + "\"."),
+        h("div", { style:{ fontSize:15, fontWeight:800, marginBottom:4, paddingRight: 28 } }, "⚙️ Pengaturan Kegiatan"),
+        h("div", { style:{ fontSize:11, color:"#64748b", marginBottom:12, lineHeight:1.4 } }, "Berlaku untuk kegiatan \"" + (roomName || roomCode) + "\"."),
 
         h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:8, color:"#0f172a" } }, "📝 Judul & Kegiatan"),
         h("div", { style:{ display:"flex", flexDirection:"column", gap:8, marginBottom: 18 } }, [
           h("div", null, [
             h("div", { style:{ fontSize: 11, fontWeight: 700, color:"#94a3b8", marginBottom: 4, letterSpacing: "0.04em" } }, "JUDUL HEADER"),
             h("input", { type: "text", value: generalDraft.header || "", onChange: e => setGeneralDraft(prev => ({ ...prev, header: e.target.value })), placeholder: DEFAULT_GENERAL.header, style: { width: "100%", height: 40, padding: "0 12px", borderRadius: 10, border: "1px solid #cbd5e1", fontSize: 13, fontWeight: 600, outline: "none" } })
+          ]),
+          h("label", {
+            style: {
+              display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", borderRadius: 12, marginBottom: 10, cursor: "pointer",
+              border: generalDraft.enableSakitReason ? "1px solid #fca5a5" : "1px solid #e2e8f0",
+              background: generalDraft.enableSakitReason ? "#fef2f2" : "#fff"
+            }
+          }, [
+            h("input", {
+              type: "checkbox",
+              checked: !!generalDraft.enableSakitReason,
+              onChange: e => setGeneralDraft(prev => ({ ...prev, enableSakitReason: e.target.checked })),
+              style: { width: 16, height: 16, accentColor: "#dc2626" }
+            }),
+            h("div", null, [
+              h("div", { style: { fontSize: 13, fontWeight: 800, color: "#0f172a" } }, "Keterangan SAKIT"),
+              h("div", { style: { fontSize: 11, color: "#64748b", fontWeight: 600, lineHeight: 1.35 } }, "Kalau aktif, pilih Sakit harus isi alasan (seperti Izin). Default: nonaktif.")
+            ])
           ]),
           h("div", null, [
             h("div", { style:{ fontSize: 11, fontWeight: 700, color:"#94a3b8", marginBottom: 4, letterSpacing: "0.04em" } }, "NAMA KEGIATAN (footer/teks)"),
@@ -6621,7 +7280,7 @@ h("button", {
         ]),
 
         h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:8, color:"#0f172a" } }, "🏷️ Label Custom (grup)"),
-        h("div", { style:{ fontSize:11, color:"#94a3b8", marginBottom:10, lineHeight:1.5, fontWeight:600 } }, "Mirip Ikhwan/Akhwat tapi bebas: lembaga, job, batch, dll. Minimal 0 (mati). Siswa bisa ditandai di kartu."),
+        h("div", { style:{ fontSize:11, color:"#94a3b8", marginBottom:10, lineHeight:1.5, fontWeight:600 } }, "Mirip Ikhwan/Akhwat tapi bebas: lembaga, job, batch, dll. Minimal 0 (mati). Anggota bisa ditandai di kartu."),
         h("div", { style:{ display:"flex", flexDirection:"column", gap:8, marginBottom:10 } },
           (customGroupsDraft || []).map((g, i) =>
             h("div", { key: g.id || i, style: { display:"flex", alignItems:"center", gap:6, flexWrap:"wrap" } }, [
@@ -6641,8 +7300,8 @@ h("button", {
           style: { height:36, padding:"0 14px", borderRadius:10, border:"1px dashed #a5b4fc", background:"#fff", color:"#4338ca", fontWeight:700, fontSize:12, cursor:"pointer", marginBottom:18 }
         }, "+ Tambah Label"),
 
-        h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:8, color:"#0f172a" } }, "👁️ Visibilitas Mode Siswa"),
-        h("div", { style:{ fontSize:11, color:"#94a3b8", marginBottom:10, lineHeight:1.45, fontWeight:600 } }, "Atur tombol/fitur yang tampil untuk mode siswa. Admin tetap melihat semua."),
+        h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:8, color:"#0f172a" } }, "👁️ Visibilitas Mode Anggota"),
+        h("div", { style:{ fontSize:11, color:"#94a3b8", marginBottom:10, lineHeight:1.45, fontWeight:600 } }, "Atur tombol/fitur yang tampil untuk mode anggota. Admin tetap melihat semua."),
         h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginBottom:18 } },
           [
             ["showIzinMasal", "ℹ️ Izin Masal"],
@@ -6653,7 +7312,10 @@ h("button", {
             ["showHistoryDots", "7H riwayat"],
             ["canMarkStatus", "✅ Bisa absen"],
             ["showSalinFormat", "⎙ Salin Format 1/2"],
-            ["sortMarkedBottom", "⬇️ Sudah absen ke bawah"]
+            ["sortMarkedBottom", "⬇️ Sudah absen ke bawah"],
+            ["showAjukanNama", "➕ Ajukan Nama"],
+            ["showAjukanStatus", "📝 Ajukan Status (alfa kemarin)"],
+            ["showInisialAZ", "🔤 Tombol inisial A–Z"]
           ].map(([key, label]) =>
             h("label", {
               key,
@@ -6667,7 +7329,7 @@ h("button", {
               h("input", {
                 type: "checkbox",
                 checked: !!(siswaUiDraft && siswaUiDraft[key]),
-                onChange: () => setSiswaUiDraft(prev => ({ ...prev, [key]: !prev[key] })),
+                onChange: () => setAnggotaUiDraft(prev => ({ ...prev, [key]: !prev[key] })),
                 style: { width:14, height:14, accentColor:"#16a34a" }
               }),
               label
@@ -6675,14 +7337,87 @@ h("button", {
           )
         ),
 
+        h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:6, marginTop: 8 } }, "📅 Tanggal mulai absen"),
+        h("div", { style:{ fontSize:11, color:"#94a3b8", marginBottom:8, lineHeight:1.45, fontWeight:600 } },
+          "Peringatan & auto-ALFA hanya dihitung mulai tanggal ini. Kosongkan = tanpa batas (semua riwayat). Berguna kalau absensi baru dimulai."),
+        h("div", { style: { display: "flex", gap: 8, marginBottom: 16, alignItems: "center" } }, [
+          h("input", {
+            type: "date",
+            value: absenStartDate || "",
+            onChange: e => setAbsenStartDate(e.target.value || ""),
+            style: { flex: 1, height: 42, padding: "0 12px", borderRadius: 12, border: "1px solid #cbd5e1", fontSize: 13, fontWeight: 700, outline: "none", background: "#fff" }
+          }),
+          h("button", {
+            type: "button",
+            onClick: async () => {
+              if (!isAdmin) return;
+              try {
+                const v = absenStartDate ? String(absenStartDate).slice(0, 10) : null;
+                await db.ref(metaPath("absen_start_date")).set(v);
+                toast(v ? ("✅ Mulai absen: " + v) : "✅ Batas mulai absen dihapus");
+              } catch { toast("⚠️ Gagal simpan tanggal mulai"); }
+            },
+            style: { height: 42, padding: "0 14px", borderRadius: 12, border: "none", background: "#0f172a", color: "#fff", fontWeight: 800, fontSize: 12, cursor: "pointer" }
+          }, "Simpan"),
+          absenStartDate && h("button", {
+            type: "button",
+            onClick: async () => {
+              setAbsenStartDate("");
+              try { await db.ref(metaPath("absen_start_date")).set(null); toast("✅ Reset tanggal mulai"); } catch {}
+            },
+            style: { height: 42, padding: "0 12px", borderRadius: 12, border: "1px solid #e2e8f0", background: "#fff", color: "#64748b", fontWeight: 700, fontSize: 12, cursor: "pointer" }
+          }, "Reset")
+        ]),
+
+        h("div", { style: { marginTop: 8, marginBottom: 12 } }, [
+          h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:6 } }, "🔑 Sandi admin room (opsional)"),
+          h("div", { style:{ fontSize:11, color:"#94a3b8", marginBottom:10, lineHeight:1.45, fontWeight:600 } },
+            "Satu sandi untuk SELURUH room ini (semua program/sub). Bukan per Subuh/Maghrib. Klien login admin cukup isi sandi ini — tanpa kode kegiatan."),
+          h("div", { style: { display: "flex", gap: 8, alignItems: "center" } }, [
+            h("input", {
+              type: "text",
+              value: roomPwdDraft,
+              onChange: e => setRoomPwdDraft(e.target.value),
+              placeholder: "Sandi admin room…",
+              style: { flex: 1, height: 42, padding: "0 12px", borderRadius: 12, border: "1px solid #c4b5fd", background: "#faf5ff", fontSize: 13, fontWeight: 700, outline: "none" }
+            }),
+            h("button", {
+              type: "button",
+              onClick: async () => {
+                if (!isAdmin || !roomCode) return;
+                const pwd = String(roomPwdDraft || "").trim();
+                if (pwd && pwd.length < 4) return toast("⚠️ Sandi min. 4 karakter");
+                try {
+                  await db.ref(metaPath("admin_password")).set(pwd || null);
+                  setRoomAdminPassword(pwd || RESET_PASSWORD);
+                  toast(pwd ? "✅ Sandi admin room disimpan (1 room penuh)" : "✅ Sandi admin room dihapus");
+                } catch { toast("⚠️ Gagal simpan sandi"); }
+              },
+              style: { height: 42, padding: "0 14px", borderRadius: 12, border: "none", background: "#7c3aed", color: "#fff", fontWeight: 800, fontSize: 12, cursor: "pointer", whiteSpace: "nowrap" }
+            }, "Simpan"),
+            h("button", {
+              type: "button",
+              onClick: async () => {
+                setRoomPwdDraft("");
+                try {
+                  await db.ref(metaPath("admin_password")).set(null);
+                  setRoomAdminPassword(RESET_PASSWORD);
+                  toast("✅ Sandi admin room dihapus");
+                } catch {}
+              },
+              style: { height: 42, padding: "0 12px", borderRadius: 12, border: "1px solid #e2e8f0", background: "#fff", color: "#64748b", fontWeight: 700, fontSize: 12, cursor: "pointer" }
+            }, "Hapus")
+          ])
+        ]),
+
         h("div", { style:{ borderTop: "1px solid #f1f5f9", paddingTop: 16, marginBottom: 18 } }, [
           h("div", { style:{ fontSize:13, fontWeight:800, marginBottom:8, color:"#0f172a" } }, "📦 Backup / Restore"),
           h("div", { style: { fontSize: 11, color: "#94a3b8", fontWeight: 600, lineHeight: 1.5, marginBottom: 10 } },
-            "Export: nama kelas, kode, pengaturan, program & sub, daftar siswa, gender, grup siswa, label grup, urutan, template salin, jadwal, alasan izin, visibilitas siswa. Data kehadiran TIDAK disertakan (real-time di Firebase)."),
+            "Export: nama kegiatan, kode, pengaturan, program & sub, daftar anggota, gender, grup siswa, label grup, urutan, template salin, jadwal, alasan izin, visibilitas siswa. Data kehadiran TIDAK disertakan (real-time di Firebase)."),
           h("button", {
             onClick: handleExportCurrent, disabled: backupBusy,
             style: { width: "100%", height: 44, borderRadius: 12, border: "none", background: "#0f172a", color: "#fff", fontWeight: 800, fontSize: 13, cursor: backupBusy ? "wait" : "pointer", opacity: backupBusy ? 0.6 : 1, marginBottom: 10 }
-          }, backupBusy ? "Memproses..." : "📥 Export Kelas Ini (JSON)"),
+          }, backupBusy ? "Memproses..." : "📥 Export Kegiatan Ini (JSON)"),
           h("label", {
             style: { display: "block", width: "100%", padding: "14px 16px", borderRadius: 12, border: "2px dashed #c4b5fd", background: "#faf5ff", textAlign: "center", cursor: "pointer", fontWeight: 800, fontSize: 13, color: "#6d28d9" }
           }, [
@@ -6731,8 +7466,8 @@ h("button", {
       h("div", { onClick: () => { if (!roomManageBusy) { setShowRoomManage(false); setDeleteRoomStep(0); setDeleteRoomTyped(""); } }, style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
       h("div", { style: { position:"relative", width:"100%", maxWidth:420, maxHeight:"90vh", overflowY:"auto", borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
         h("button", { onClick: () => { if (!roomManageBusy) { setShowRoomManage(false); setDeleteRoomStep(0); setDeleteRoomTyped(""); } }, style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14 } }, "✕"),
-        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6, paddingRight: 30 } }, "🏫 Kelola Kelas"),
-        h("div", { style:{ fontSize:12, color:"#64748b", marginBottom:18, lineHeight:1.45, fontWeight:600 } }, "Ganti nama atau hapus kelas ini secara permanen."),
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6, paddingRight: 30 } }, "🏫 Kelola Kegiatan"),
+        h("div", { style:{ fontSize:12, color:"#64748b", marginBottom:18, lineHeight:1.45, fontWeight:600 } }, "Ganti nama atau hapus kegiatan ini secara permanen."),
 
         h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", letterSpacing:"0.06em", marginBottom:6 } }, "KODE AKSES (bisa diganti)"),
         h("div", { style: { display:"flex", alignItems:"center", gap:8, marginBottom:8 } }, [
@@ -6754,7 +7489,7 @@ h("button", {
             style: { flex:1, height:40, borderRadius:12, border:"none", background: (roomCodeDraft && roomCodeDraft !== roomCode) ? "#0891b2" : "#cbd5e1", color:"#fff", fontWeight:800, fontSize:13, cursor: roomManageBusy ? "wait" : "pointer", opacity: roomManageBusy ? 0.6 : 1 }
           }, roomManageBusy ? "Memproses..." : "💾 Simpan Kode Baru"),
         ]),
-        h("div", { style:{ fontSize:11, color:"#94a3b8", fontWeight:600, marginBottom:16, lineHeight:1.45 } }, "Mengubah kode akan memindahkan seluruh data kelas ke kode baru. Siswa harus pakai kode baru untuk masuk."),
+        h("div", { style:{ fontSize:11, color:"#94a3b8", fontWeight:600, marginBottom:16, lineHeight:1.45 } }, "Mengubah kode akan memindahkan seluruh data kelas ke kode baru. Anggota harus pakai kode baru untuk masuk."),
 
         h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", letterSpacing:"0.06em", marginBottom:6 } }, "NAMA KELAS"),
         h("div", { style: { display:"flex", gap:8, marginBottom:20 } }, [
@@ -6769,6 +7504,23 @@ h("button", {
           h("button", {
             onClick: saveRoomName, disabled: roomManageBusy,
             style: { height:44, padding:"0 16px", borderRadius:12, border:"none", background:"#0f172a", color:"#fff", fontWeight:800, fontSize:13, cursor: roomManageBusy ? "wait" : "pointer", opacity: roomManageBusy ? 0.6 : 1 }
+          }, "Simpan")
+        ]),
+
+        h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", letterSpacing:"0.06em", marginTop:14, marginBottom:6 } }, "SANDI ADMIN ROOM (opsional)"),
+        h("div", { style:{ fontSize:11, color:"#64748b", marginBottom:8, lineHeight:1.45, fontWeight:600 } },
+          "Untuk klien/pengurus room ini saja. Bisa atur program, sub, jadwal, anggota — tidak bisa mengedit room lain. Sandi super (LP2SSC_ID) tetap untuk semua room."),
+        h("div", { style: { display:"flex", alignItems:"center", gap:8, marginBottom:14 } }, [
+          h("input", {
+            type: "text", value: roomPwdDraft,
+            onChange: e => setRoomPwdDraft(e.target.value),
+            disabled: roomManageBusy,
+            placeholder: "Buat sandi admin room…",
+            style: { flex:1, height:44, padding:"0 14px", borderRadius:12, border:"1px solid #cbd5e1", fontSize:14, fontWeight:700, outline:"none" }
+          }),
+          h("button", {
+            onClick: saveRoomAdminPassword, disabled: roomManageBusy,
+            style: { height:44, padding:"0 16px", borderRadius:12, border:"none", background:"#7c3aed", color:"#fff", fontWeight:800, fontSize:13, cursor: roomManageBusy ? "wait" : "pointer", opacity: roomManageBusy ? 0.6 : 1 }
           }, "Simpan")
         ]),
 
@@ -6800,7 +7552,7 @@ h("button", {
           ]),
           deleteRoomStep === 2 && h("div", { style: { background: deleteRoomMode === "all" ? "#fef2f2" : "#fffbeb", border: deleteRoomMode === "all" ? "1px solid #fecaca" : "1px solid #fde68a", borderRadius:14, padding:14 } }, [
             h("div", { style:{ fontSize:12, fontWeight:700, color: deleteRoomMode === "all" ? "#7f1d1d" : "#92400e", marginBottom:8, lineHeight:1.45 } },
-              ["Ketik kode kelas ", h("strong", null, roomCode), " untuk konfirmasi:"]),
+              ["Ketik kode kegiatan ", h("strong", null, roomCode), " untuk konfirmasi:"]),
             h("input", {
               type: "text", value: deleteRoomTyped,
               onChange: e => setDeleteRoomTyped(e.target.value.toUpperCase()),
@@ -6821,33 +7573,81 @@ h("button", {
       ])
     ]),
 
-    // Floating actions — Cari Nama + Ajukan Nama (siswa)
+    // Setelah loncat inisial (Y/Z/dll): tombol kembali ke bar A–Z (bukan di atas list)
+    azJumpLetter && !showSearchModal && h("button", {
+      type: "button",
+      title: "Kembali ke inisial A–Z",
+      onClick: () => {
+        const bar = document.getElementById("az-jump-bar");
+        if (bar) bar.scrollIntoView({ behavior: "smooth", block: "center" });
+        else window.scrollTo({ top: 0, behavior: "smooth" });
+        setAzJumpLetter("");
+      },
+      style: {
+        position: "fixed", left: 16, bottom: 24, zIndex: 120,
+        height: 52, padding: "0 16px", borderRadius: 999,
+        border: "none", background: "#ea580c", color: "#fff",
+        fontWeight: 800, fontSize: 13, cursor: "pointer",
+        boxShadow: "0 10px 28px rgba(234,88,12,.4)",
+        display: "flex", alignItems: "center", gap: 8
+      }
+    }, ["⬆️", " Inisial"]),
+
+    // Floating menu — 1 tombol buka/tutup + aksi siswa
     !showSearchModal && h("div", {
       style: { position: "fixed", right: 16, bottom: 24, zIndex: 120, display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 10 }
     }, [
-      !isAdmin && h("button", {
-        onClick: () => { setNameRequestInput(""); setShowNameRequest(true); },
-        title: "Ajukan nama baru",
-        style: {
-          height: 48, padding: "0 16px", borderRadius: 999,
-          border: "none", background: "#0369a1", color: "#fff",
-          fontWeight: 800, fontSize: 13, cursor: "pointer",
-          boxShadow: "0 10px 28px rgba(3,105,161,.35)",
-          display: "flex", alignItems: "center", gap: 8
-        }
-      }, ["➕", " Ajukan Nama"]),
+      showFabMenu && h("div", {
+        style: { display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 10, animation: "scaleIn .2s ease" }
+      }, [
+        !isAdmin && (siswaUi && siswaUi.showAjukanStatus !== false) && h("button", {
+          onClick: () => { setShowFabMenu(false); openStatusRequestModal(); },
+          title: "Ajukan koreksi status (alfa kemarin)",
+          style: {
+            height: 46, padding: "0 14px", borderRadius: 999, border: "none", background: "#c2410c", color: "#fff",
+            fontWeight: 800, fontSize: 12, cursor: "pointer", boxShadow: "0 10px 28px rgba(194,65,12,.35)",
+            display: "flex", alignItems: "center", gap: 8
+          }
+        }, ["📝", " Ajukan Status"]),
+        !isAdmin && (siswaUi && siswaUi.showAjukanNama !== false) && h("button", {
+          onClick: () => {
+            setShowFabMenu(false);
+            setNameRequestInput("");
+            setNameRequestBatch(batchKey || "");
+            setNameRequestGender("");
+            setNameRequestGroup("");
+            setShowNameRequest(true);
+          },
+          title: "Ajukan nama baru",
+          style: {
+            height: 48, padding: "0 16px", borderRadius: 999, border: "none", background: "#0369a1", color: "#fff",
+            fontWeight: 800, fontSize: 13, cursor: "pointer", boxShadow: "0 10px 28px rgba(3,105,161,.35)",
+            display: "flex", alignItems: "center", gap: 8
+          }
+        }, ["➕", " Ajukan Nama"]),
+        (isAdmin || (siswaUi && siswaUi.showCariNama !== false)) && h("button", {
+          onClick: () => { setShowFabMenu(false); openSearch(); },
+          title: "Cari Nama",
+          style: {
+            height: 52, padding: "0 18px", borderRadius: 999, border: "none", background: "#0f172a", color: "#fff",
+            fontWeight: 800, fontSize: 14, cursor: "pointer", boxShadow: "0 10px 28px rgba(15,23,42,.35)",
+            display: "flex", alignItems: "center", gap: 8
+          }
+        }, ["🔍", " Cari Nama"])
+      ]),
       h("button", {
-        onClick: openSearch,
-        title: "Cari Nama",
+        onClick: () => setShowFabMenu(v => !v),
+        title: showFabMenu ? "Tutup menu" : "Buka menu",
         style: {
-          height: 52, padding: "0 18px", borderRadius: 999,
-          border: "none", background: "#0f172a", color: "#fff",
-          fontWeight: 800, fontSize: 14, cursor: "pointer",
-          boxShadow: "0 10px 28px rgba(15,23,42,.35)",
-          display: "flex", alignItems: "center", gap: 8
+          width: 56, height: 56, borderRadius: 999, border: "none",
+          background: showFabMenu ? "#64748b" : "#0f172a", color: "#fff",
+          fontWeight: 800, fontSize: 22, cursor: "pointer",
+          boxShadow: "0 10px 28px rgba(15,23,42,.4)",
+          display: "flex", alignItems: "center", justifyContent: "center"
         }
-      }, ["🔍", " Cari Nama"])
+      }, showFabMenu ? "🔽" : "🔼")
     ]),
+
 
     showLiburConfirm && h("div", { style: { position:"fixed", inset:0, zIndex:200, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
       h("div", { onClick: () => setShowLiburConfirm(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
@@ -6918,27 +7718,122 @@ h("button", {
     }, "📴 HARI INI LIBUR — Auto-ALFA dimatikan untuk tanggal ini"),
 
 
-    // Modal siswa: ajukan nama
+    // Modal siswa: ajukan nama (nama + sub + gender + grup)
     showNameRequest && !isAdmin && h("div", { style: { position:"fixed", inset:0, zIndex:230, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
       h("div", { onClick: () => !nameRequestBusy && setShowNameRequest(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
-      h("div", { style: { position:"relative", width:"100%", maxWidth:400, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
+      h("div", { style: { position:"relative", width:"100%", maxWidth:420, maxHeight:"90vh", overflowY:"auto", borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
         h("button", { onClick: () => !nameRequestBusy && setShowNameRequest(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", fontSize:14 } }, "✕"),
         h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6, paddingRight:30 } }, "➕ Ajukan Nama"),
         h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginBottom:14, lineHeight:1.5 } },
-          "Nama kamu belum ada di daftar? Isi di bawah. Admin akan meninjau dan menambahkan ke program/sub yang sesuai."),
+          "Isi nama, pilih program/sub, dan lengkapi gender/grup jika diminta. Admin akan meninjau."),
+        h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", marginBottom:6 } }, "NAMA LENGKAP"),
         h("input", {
           type: "text",
           value: nameRequestInput,
           onChange: e => setNameRequestInput(e.target.value.toUpperCase()),
-          onKeyDown: e => { if (e.key === "Enter") submitNameRequest(); },
           placeholder: "NAMA LENGKAP",
           autoFocus: true,
           disabled: nameRequestBusy,
-          style: { width:"100%", height:48, padding:"0 14px", borderRadius:12, border:"1px solid #cbd5e1", fontSize:15, fontWeight:800, letterSpacing:"0.04em", outline:"none", marginBottom:12, textTransform:"uppercase" }
+          style: { width:"100%", height:46, padding:"0 14px", borderRadius:12, border:"1px solid #cbd5e1", fontSize:15, fontWeight:800, outline:"none", marginBottom:12, textTransform:"uppercase" }
         }),
-        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
+        h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", marginBottom:6 } }, "PROGRAM / SUB"),
+        h("select", {
+          value: nameRequestBatch || batchKey || "",
+          onChange: e => setNameRequestBatch(e.target.value),
+          style: { width:"100%", height:44, padding:"0 12px", borderRadius:12, border:"1px solid #cbd5e1", fontSize:13, fontWeight:700, marginBottom:12, outline:"none", background:"#fff" }
+        }, (allBatchEntries || []).map(ent => h("option", { key: ent.key, value: ent.key }, ent.label || ent.key))),
+        h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", marginBottom:6 } }, "GENDER (opsional)"),
+        h("div", { style: { display:"flex", gap:8, marginBottom:12 } }, [
+          h("button", { type:"button", onClick: () => setNameRequestGender(nameRequestGender === "L" ? "" : "L"), style: { flex:1, height:40, borderRadius:10, fontWeight:800, fontSize:13, cursor:"pointer", border: nameRequestGender==="L" ? "none" : "1px solid #cbd5e1", background: nameRequestGender==="L" ? "#3b82f6" : "#fff", color: nameRequestGender==="L" ? "#fff" : "#334155" } }, "♂ Laki-laki"),
+          h("button", { type:"button", onClick: () => setNameRequestGender(nameRequestGender === "P" ? "" : "P"), style: { flex:1, height:40, borderRadius:10, fontWeight:800, fontSize:13, cursor:"pointer", border: nameRequestGender==="P" ? "none" : "1px solid #cbd5e1", background: nameRequestGender==="P" ? "#ec4899" : "#fff", color: nameRequestGender==="P" ? "#fff" : "#334155" } }, "♀ Perempuan")
+        ]),
+        (customGroups || []).length > 0 && h("div", null, [
+          h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", marginBottom:6 } }, "GRUP (opsional)"),
+          h("select", {
+            value: nameRequestGroup,
+            onChange: e => setNameRequestGroup(e.target.value),
+            style: { width:"100%", height:44, padding:"0 12px", borderRadius:12, border:"1px solid #cbd5e1", fontSize:13, fontWeight:700, marginBottom:12, outline:"none", background:"#fff" }
+          }, [
+            h("option", { value: "" }, "— Tidak pilih —"),
+            ...(customGroups || []).map(g => h("option", { key: g.id, value: g.id }, (g.emoji ? g.emoji + " " : "") + g.label))
+          ])
+        ]),
+        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginTop:8 } }, [
           h("button", { onClick: () => setShowNameRequest(false), disabled: nameRequestBusy, style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Batal"),
           h("button", { onClick: submitNameRequest, disabled: nameRequestBusy, style: { borderRadius:999, background:"#0369a1", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:800, cursor: nameRequestBusy ? "wait" : "pointer", opacity: nameRequestBusy ? 0.6 : 1 } }, nameRequestBusy ? "Mengirim..." : "Kirim")
+        ])
+      ])
+    ]),
+
+    // Modal siswa: ajukan status (alfa kemarin)
+    showStatusRequest && !isAdmin && h("div", { style: { position:"fixed", inset:0, zIndex:230, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => !statusReqBusy && setShowStatusRequest(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:420, maxHeight:"90vh", overflowY:"auto", borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
+        h("button", { onClick: () => !statusReqBusy && setShowStatusRequest(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", fontSize:14 } }, "✕"),
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:6, paddingRight:30 } }, "📝 Ajukan Status"),
+        h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginBottom:14, lineHeight:1.5 } },
+          "Untuk koreksi absen kemarin (" + yesterdayStr + "). Hanya nama yang berstatus ALFA. Admin harus menyetujui."),
+        h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", marginBottom:6 } }, "NAMA (ALFA kemarin)"),
+        h("select", {
+          value: statusReqName,
+          onChange: e => setStatusReqName(e.target.value),
+          style: { width:"100%", height:44, padding:"0 12px", borderRadius:12, border:"1px solid #cbd5e1", fontSize:13, fontWeight:700, marginBottom:12, outline:"none", background:"#fff" }
+        }, [
+          h("option", { value: "" }, statusReqAlfaList.length ? "— Pilih nama —" : "— Tidak ada ALFA —"),
+          ...statusReqAlfaList.map(n => h("option", { key: n, value: n }, n))
+        ]),
+        h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", marginBottom:6 } }, "STATUS DIAJUKAN"),
+        h("div", { style: { display:"grid", gridTemplateColumns:"1fr 1fr 1fr", gap:8, marginBottom:12 } },
+          ["HADIR","IZIN","SAKIT"].map(k => h("button", {
+            key: k, type: "button", onClick: () => setStatusReqStatus(k),
+            style: { height:40, borderRadius:10, fontWeight:800, fontSize:12, cursor:"pointer",
+              border: statusReqStatus===k ? "none" : "1px solid #cbd5e1",
+              background: statusReqStatus===k ? (STATUS[k] && STATUS[k].solid) : "#fff",
+              color: statusReqStatus===k ? "#fff" : "#334155" }
+          }, k))
+        ),
+        statusReqStatus === "IZIN" && h("div", { style: { display: "grid", gap: 8, marginBottom: 12 } }, [
+          h("div", { style: { display: "flex", flexWrap: "wrap", gap: 6 } },
+            (izinOptions || []).map(opt => {
+              const active = String(statusReqReason || "").trim() === opt;
+              return h("button", {
+                key: opt,
+                type: "button",
+                onClick: () => setStatusReqReason(opt),
+                style: {
+                  padding: "8px 12px", borderRadius: 10, fontSize: 12, fontWeight: 800, cursor: "pointer",
+                  border: active ? "none" : "1px solid rgba(59,130,246,.3)",
+                  background: active ? "#3b82f6" : "#eff6ff",
+                  color: active ? "#fff" : "#1e40af"
+                }
+              }, opt);
+            })
+          ),
+          h("input", {
+            type: "text", value: statusReqReason, onChange: e => setStatusReqReason(e.target.value),
+            placeholder: "Atau ketik alasan lain...",
+            style: { width:"100%", height:42, padding:"0 12px", borderRadius:12, border:"1px solid #cbd5e1", fontSize:13, fontWeight:600, outline:"none" }
+          })
+        ]),
+        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
+          h("button", { onClick: () => setShowStatusRequest(false), style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Batal"),
+          h("button", { onClick: submitStatusRequest, disabled: statusReqBusy || !statusReqAlfaList.length, style: { borderRadius:999, background:"#c2410c", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:800, cursor: statusReqBusy ? "wait" : "pointer", opacity: statusReqBusy ? 0.6 : 1 } }, statusReqBusy ? "Mengirim..." : "Kirim")
+        ])
+      ])
+    ]),
+
+    // Konfirmasi buka sub nonaktif dari pencarian
+    searchConfirmInactive && h("div", { style: { position:"fixed", inset:0, zIndex:240, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => setSearchConfirmInactive(null), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:380, borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)" } }, [
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:8 } }, "Buka sub nonaktif?"),
+        h("div", { style:{ fontSize:13, color:"#64748b", fontWeight:600, marginBottom:8, lineHeight:1.5 } },
+          searchConfirmInactive.name + " ada di:"),
+        h("div", { style:{ fontSize:13, fontWeight:800, color:"#0f172a", marginBottom:16 } }, searchConfirmInactive.label),
+        h("div", { style:{ fontSize:12, color:"#94a3b8", marginBottom:16 } }, "Sub/program ini tidak aktif hari ini. Yakin pindah ke sana?"),
+        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
+          h("button", { onClick: () => setSearchConfirmInactive(null), style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Tidak"),
+          h("button", { onClick: () => { const t = searchConfirmInactive; setSearchConfirmInactive(null); goToStudent(t.name, t.batchKey); }, style: { borderRadius:999, background:"#0f172a", border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:800, cursor:"pointer" } }, "Ya, buka")
         ])
       ])
     ]),
@@ -6948,7 +7843,7 @@ h("button", {
       h("div", { onClick: () => !nameRequestBusy && setShowNameRequestAdmin(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
       h("div", { style: { position:"relative", width:"100%", maxWidth:460, maxHeight:"90vh", overflowY:"auto", borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)", animation:"scaleIn .25s ease" } }, [
         h("button", { onClick: () => !nameRequestBusy && setShowNameRequestAdmin(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", fontSize:14 } }, "✕"),
-        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:4, paddingRight:30 } }, "📝 Ajuan Nama Siswa"),
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:4, paddingRight:30 } }, "📝 Ajuan Nama Anggota"),
         h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginBottom:14, lineHeight:1.45 } },
           pendingNameRequests.length + " menunggu. Pilih nama, pilih program/sub tujuan, lalu setujui."),
         h("div", { style:{ fontSize:11, fontWeight:800, color:"#94a3b8", letterSpacing:"0.06em", marginBottom:6 } }, "TAMBAH KE"),
@@ -6984,7 +7879,11 @@ h("button", {
                   h("div", { style:{ flex:1, minWidth:0 } }, [
                     h("div", { style:{ fontSize:14, fontWeight:800, color:"#0f172a" } }, r.name),
                     h("div", { style:{ fontSize:10, color:"#94a3b8", fontWeight:600 } },
-                      r.at ? new Date(r.at).toLocaleString("id-ID") : "")
+                      (r.targetBatch ? ((allBatchEntries.find(e => e.key === r.targetBatch) || {}).label || r.targetBatch) + " · " : "") +
+                      (r.gender ? r.gender + " · " : "") +
+                      (r.group ? ("grup " + r.group + " · ") : "") +
+                      (r.at ? new Date(r.at).toLocaleString("id-ID") : "")
+                    )
                   ]),
                   h("button", {
                     onClick: () => rejectNameRequest(r.id),
@@ -7004,6 +7903,64 @@ h("button", {
               cursor: nameRequestBusy ? "wait" : "pointer", opacity: nameRequestBusy ? 0.6 : 1
             }
           }, nameRequestBusy ? "Menyimpan..." : "✓ Setujui & Tambah")
+        ])
+      ])
+    ]),
+
+
+    // Modal admin: setujui ajuan status
+    showStatusRequestAdmin && isAdmin && h("div", { style: { position:"fixed", inset:0, zIndex:230, display:"flex", alignItems:"center", justifyContent:"center", padding:16 } }, [
+      h("div", { onClick: () => !statusReqBusy && setShowStatusRequestAdmin(false), style: { position:"absolute", inset:0, background:"rgba(0,0,0,.5)", backdropFilter:"blur(6px)" } }),
+      h("div", { style: { position:"relative", width:"100%", maxWidth:460, maxHeight:"90vh", overflowY:"auto", borderRadius:24, background:"#fff", padding:24, boxShadow:"0 20px 60px -12px rgba(0,0,0,.4)" } }, [
+        h("button", { onClick: () => !statusReqBusy && setShowStatusRequestAdmin(false), style: { position:"absolute", right:12, top:12, width:32, height:32, borderRadius:999, background:"#f4f4f5", border:"none", color:"#71717a", cursor:"pointer", fontSize:14 } }, "✕"),
+        h("div", { style:{ fontSize:16, fontWeight:800, marginBottom:4, paddingRight:30 } }, "📝 Ajuan Status"),
+        h("div", { style:{ fontSize:12, color:"#64748b", fontWeight:600, marginBottom:14 } }, pendingStatusRequests.length + " menunggu ACC (koreksi alfa kemarin)"),
+        h("div", { style: { display:"grid", gap:8, marginBottom:16 } },
+          pendingStatusRequests.length === 0
+            ? h("div", { style:{ padding:20, textAlign:"center", color:"#94a3b8", fontWeight:600, fontSize:13 } }, "Tidak ada pengajuan")
+            : pendingStatusRequests.map(r => {
+                const on = !!statusApproveSelected[r.id];
+                const lab = (allBatchEntries.find(e => e.key === r.batchKey) || {}).label || r.batchKey;
+                return h("div", {
+                  key: r.id,
+                  style: {
+                    display:"flex", alignItems:"center", gap:10, padding:"12px 14px", borderRadius:14,
+                    border: on ? "1px solid #fdba74" : "1px solid #e2e8f0",
+                    background: on ? "#fff7ed" : "#fafafa"
+                  }
+                }, [
+                  h("input", {
+                    type: "checkbox", checked: on,
+                    onChange: () => setStatusApproveSelected(prev => {
+                      const n = { ...prev };
+                      if (n[r.id]) delete n[r.id]; else n[r.id] = true;
+                      return n;
+                    }),
+                    style: { width:16, height:16, accentColor:"#c2410c" }
+                  }),
+                  h("div", { style:{ flex:1, minWidth:0 } }, [
+                    h("div", { style:{ fontSize:14, fontWeight:800 } }, r.name + " → " + r.wantStatus),
+                    h("div", { style:{ fontSize:10, color:"#94a3b8", fontWeight:600 } },
+                      r.date + " · " + lab + (r.reason ? (" · " + r.reason) : ""))
+                  ]),
+                  h("button", {
+                    onClick: () => rejectStatusRequest(r.id),
+                    style: { height:32, padding:"0 10px", borderRadius:8, border:"1px solid #fecaca", background:"#fff", color:"#b91c1c", fontWeight:700, fontSize:11, cursor:"pointer" }
+                  }, "Tolak")
+                ]);
+              })
+        ),
+        h("div", { style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 } }, [
+          h("button", { onClick: () => setShowStatusRequestAdmin(false), style: { borderRadius:999, background:"#f4f4f5", border:"1px solid #e4e4e7", padding:"12px 16px", fontSize:13, fontWeight:700, cursor:"pointer" } }, "Tutup"),
+          h("button", {
+            onClick: approveStatusRequests,
+            disabled: statusReqBusy || !Object.keys(statusApproveSelected).some(k => statusApproveSelected[k]),
+            style: {
+              borderRadius:999, border:"none", color:"#fff", padding:"12px 16px", fontSize:13, fontWeight:800,
+              background: Object.keys(statusApproveSelected).some(k => statusApproveSelected[k]) ? "#16a34a" : "#cbd5e1",
+              cursor: statusReqBusy ? "wait" : "pointer"
+            }
+          }, statusReqBusy ? "Menyimpan..." : "✓ Setujui")
         ])
       ])
     ]),
